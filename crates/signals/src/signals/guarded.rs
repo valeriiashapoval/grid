@@ -69,7 +69,7 @@ impl LoadStore {
                 ..Ingested::default()
             };
         };
-        self.remember_fences(&staged.batches, &orders);
+        self.remember_fences(&staged.batches, &orders, scrape.local_now_ms);
         if staged.invalid {
             self.reject_response(scrape);
             return staged.rejected;
@@ -97,15 +97,27 @@ impl LoadStore {
             return None;
         }
         let revision = batch.revision.as_ref()?;
-        let rollback = self
-            .providers
+        // For an active provider, check its in-memory rollback guard.
+        if let Some(provider) = self.providers.get(key) {
+            return (!provider.rollback(revision)).then(|| revision.order());
+        }
+        // For an evicted provider, the generation fence still gates replays:
+        // a lower-generation batch must not advance site authority even if its
+        // epoch+sequence would otherwise look newer.
+        let generation_rollback = self
+            .generation_fences
             .get(key)
-            .is_some_and(|provider| provider.rollback(revision));
-        (!rollback).then(|| revision.order())
+            .is_some_and(|fence| fence.0 == revision.uid && revision.generation < fence.1);
+        (!generation_rollback).then(|| revision.order())
     }
 
     /// Valid control metadata fences old responses even if its payload is lost.
-    fn remember_fences(&self, batches: &BTreeMap<Box<str>, Batch<'_>>, orders: &BTreeMap<Box<str>, (u64, u64)>) {
+    fn remember_fences(
+        &self,
+        batches: &BTreeMap<Box<str>, Batch<'_>>,
+        orders: &BTreeMap<Box<str>, (u64, u64)>,
+        now_ms: i64,
+    ) {
         for (key, batch) in batches {
             let Some(order) = self.publication_order(key, batch) else {
                 continue;
@@ -123,7 +135,7 @@ impl LoadStore {
                     entry.insert(Provider::default())
                 },
             };
-            provider.observe(revision);
+            provider.observe(revision, now_ms);
         }
     }
 
@@ -175,6 +187,7 @@ impl LoadStore {
                 Commit::Duplicate => continue,
                 Commit::Capped => &mut tally.capped,
                 Commit::Rejected => &mut tally.unparsed,
+                Commit::Refused => &mut tally.refused,
             };
             *slot = slot.saturating_add(count.max(1));
         }
@@ -186,6 +199,14 @@ impl LoadStore {
         let mut provider = match self.providers.entry(key) {
             Entry::Occupied(entry) => entry.into_ref(),
             Entry::Vacant(entry) => {
+                if let Some(revision) = &batch.revision
+                    && self
+                        .generation_fences
+                        .get(entry.key().as_ref())
+                        .is_some_and(|fence| fence.0 == revision.uid && revision.generation < fence.1)
+                {
+                    return Commit::Refused;
+                }
                 if !self.admit_new_provider(&batch.site) {
                     return Commit::Capped;
                 }
@@ -207,7 +228,9 @@ impl LoadStore {
                 continue;
             };
             row.sample.at_ms = at_ms;
-            push_observation(&mut provider, &row, (self.combine)(row.metric), self.window);
+            if push_observation(&mut provider, &row, (self.combine)(row.metric), self.window) {
+                provider.touched_ms = provider.touched_ms.max(scrape.local_now_ms);
+            }
         }
         drop(provider);
         Commit::Accepted
@@ -279,6 +302,8 @@ enum Commit {
     Capped,
     /// The batch failed validation or publication ordering.
     Rejected,
+    /// The generation fence refused a lower-generation replay of an evicted provider.
+    Refused,
 }
 
 /// Qualification and ordering retained even when windows are retired.
@@ -305,6 +330,16 @@ impl Guard {
 }
 
 impl Provider {
+    /// UID and generation of the highest fence or accepted publication, for the
+    /// generation fence that persists through eviction; `None` if never seen.
+    pub(super) fn generation_fence(&self) -> Option<(&str, u64)> {
+        self.guard
+            .fence
+            .as_ref()
+            .or(self.guard.newest.as_ref())
+            .map(|rev| (rev.uid.as_str(), rev.generation))
+    }
+
     /// Repeated polls of a complete publication cannot refresh its age or qualification.
     fn duplicate(&self, batch: &Batch<'_>) -> bool {
         batch
@@ -340,7 +375,7 @@ impl Provider {
     }
 
     /// Remember authority independently from accepting its payload.
-    fn observe(&mut self, revision: &Revision) {
+    fn observe(&mut self, revision: &Revision, now_ms: i64) {
         if self
             .guard
             .fence
@@ -349,6 +384,7 @@ impl Provider {
         {
             return;
         }
+        self.touched_ms = self.touched_ms.max(now_ms);
         if self.guard.fence.as_ref().is_some_and(|held| {
             held.uid != revision.uid
                 || held.generation != revision.generation
@@ -1328,6 +1364,52 @@ mod tests {
             None,
             "the stale invalidation still fences old authority"
         );
+    }
+
+    #[test]
+    fn an_idle_provider_is_evicted_but_its_site_fence_still_refuses_old_batches() {
+        let store = store();
+        ingest(&store, &batch("u", 1, 2, 5, 1_000), 1_000);
+        assert!(store.newest_at("b/m").is_some(), "the provider is held");
+        let other = batch("o", 1, 2, 6, 63_000).replace("grid_provider=\"m\"", "grid_provider=\"n\"");
+        ingest(&store, &other, 63_000);
+        assert_eq!(store.newest_at("b/m"), None, "the idle provider was evicted");
+        assert_eq!(store.provider_count(), 1, "only the live provider remains");
+        ingest(&store, &batch("u", 1, 1, 1, 62_500), 63_000);
+        assert_eq!(
+            store.newest_at("b/m"),
+            None,
+            "the site fence still refuses a batch older than its newest"
+        );
+    }
+
+    #[test]
+    fn a_newer_sequence_lower_generation_replay_after_eviction_is_refused() {
+        let store = store();
+        ingest(&store, &batch("u", 2, 1, 5, 1_000), 1_000);
+        let other = batch("o", 1, 1, 6, 63_000).replace("grid_provider=\"m\"", "grid_provider=\"n\"");
+        ingest(&store, &other, 63_000);
+        assert_eq!(store.newest_at("b/m"), None, "provider m (gen=2) was evicted by provider n");
+        let tally = store.ingest_at(&batch("u", 1, 1, 7, 63_000), 63_000, 63_000, "b");
+        assert_eq!(
+            store.newest_at("b/m"),
+            None,
+            "sequence 7 > 6 would advance site authority, but gen=1 < 2 is refused by the generation fence"
+        );
+        assert_eq!(
+            tally.refused,
+            2,
+            "the batch's revision and payload rows are both counted as refused"
+        );
+    }
+
+    #[test]
+    fn a_republished_batch_does_not_keep_a_provider_alive() {
+        let store = store();
+        ingest(&store, &batch("u", 1, 2, 5, 1_000), 1_000);
+        ingest(&store, &batch("u", 1, 2, 5, 1_000), 40_000);
+        assert_eq!(store.evict_idle(70_000), 1, "a re-served batch earns no new lease");
+        assert_eq!(store.provider_count(), 0, "the provider was evicted");
     }
 
     #[test]

@@ -7,6 +7,26 @@
 //! The exposition tokenizer is shared with the producer and lives in the sibling
 //! exposition module. This module owns the consumer side: extracting the grid
 //! target labels fail-closed and holding the windowed store.
+//!
+//! # Bounds
+//!
+//! Every dimension of the store is capped, so a hostile or misconfigured peer
+//! cannot grow it without limit:
+//!
+//! | Dimension | Cap |
+//! |-----------|-----|
+//! | Providers in the store | `MAX_PROVIDERS` (4096) |
+//! | Providers per attributed site | `MAX_PROVIDERS_PER_OWNER` (256) |
+//! | Metric names per provider | `MAX_METRICS_PER_PROVIDER` (64) |
+//! | Samples per series | `MAX_SAMPLES_PER_SERIES` (128) |
+//!
+//! The samples held are therefore at most 4096 x 64 x 128 = 33,554,432, at 16
+//! bytes each: 512 MiB. That is a ceiling for a flood, not a working-set size;
+//! it excludes keys and per-series label bookkeeping. Slots are not held for
+//! good: a provider with no new authority or sample for a whole retention
+//! window is evicted ([`LoadStore::evict_idle`]), and so is any series idle
+//! that long, so a provider that went away frees its slot for a later one. Lines
+//! a cap refuses are counted as `cap` in [`Ingested`].
 
 use std::{
     borrow::Cow,
@@ -27,8 +47,9 @@ mod guarded;
 pub use guarded::LearningState;
 
 /// Cap on providers retained, so a misconfigured or hostile endpoint cannot grow
-/// the store without bound. Keys are retained once seen (not LRU-evicted), so the
-/// bound is on distinct site/cluster keys, not on churn; the operator is the trust
+/// the store without bound. A key keeps its slot while it is live and releases it
+/// once idle for a retention window ([`LoadStore::evict_idle`]), so the bound is
+/// on live site/cluster keys; the operator is the trust
 /// source that stamps them. Size this as roughly max enrolled sites times realistic
 /// providers-per-site: owner count is bounded by CA-issued identities, and past
 /// [`MAX_PROVIDERS`] / [`MAX_PROVIDERS_PER_OWNER`] owners the global cap
@@ -82,6 +103,10 @@ pub const MAX_RELAY_AGE_MS: i64 = 86_400_000; // one day
 /// breaks the exact-instant joins.
 const ORIGIN_TOLERANCE_MS: u64 = 1;
 
+/// Least time between two idle sweeps of the store, on the ingest clock. A sweep
+/// walks every provider, so a busy poller does not repeat it on every response.
+const SWEEP_INTERVAL_MS: i64 = 1_000;
+
 /// A no-skew reference-and-local clock for tests: it sits above the small stamps
 /// the tests use and well within [`MAX_RELAY_AGE_MS`] of them, so `rebase_age`
 /// restamps each sample onto its own value (an identity).
@@ -119,17 +144,21 @@ pub struct Ingested {
     pub capped: u64,
     /// Lines that did not parse as a stamped sample.
     pub unparsed: u64,
+    /// Batches refused by the generation fence (lower-generation replay of an
+    /// evicted provider), counted by the number of rows they carried.
+    pub refused: u64,
 }
 
 impl Ingested {
     /// Each drop reason with its count, for a counter.
     #[must_use]
-    pub const fn dropped(&self) -> [(&'static str, u64); 4] {
+    pub const fn dropped(&self) -> [(&'static str, u64); 5] {
         [
             ("skew", self.skewed),
             ("site_mismatch", self.mismatched),
             ("cap", self.capped),
             ("parse", self.unparsed),
+            ("refused", self.refused),
         ]
     }
 }
@@ -159,7 +188,9 @@ impl Series {
     /// Append the observation's sample if it is newer than what is held, fold it into the
     /// newest sample if it is another label set at the same instant or the same published
     /// observation restamped, then evict past `window`.
-    fn push(&mut self, observation: &Observation<'_>, combine: Combine, window: Duration) {
+    /// Returns `true` when a new sample was appended, `false` when the
+    /// observation was folded into the existing newest sample or ignored.
+    fn push(&mut self, observation: &Observation<'_>, combine: Combine, window: Duration) -> bool {
         let sample = observation.sample;
         if let Some(last) = self.samples.last() {
             let republished = self
@@ -167,10 +198,10 @@ impl Series {
                 .is_some_and(|held| observation.origin_ms.abs_diff(held) <= ORIGIN_TOLERANCE_MS);
             if republished || sample.at_ms == last.at_ms {
                 self.fold(observation.labels, sample.value, combine);
-                return;
+                return false;
             }
             if sample.at_ms < last.at_ms {
-                return;
+                return false;
             }
         }
         self.newest_labels.clear();
@@ -195,6 +226,7 @@ impl Series {
         if drop_to > 0 {
             self.samples.drain(..drop_to);
         }
+        true
     }
 
     /// Combine `value` into the newest sample unless its label set was already folded.
@@ -219,6 +251,10 @@ struct Provider {
     guard: guarded::Guard,
     /// Metric name to its window.
     metrics: HashMap<Box<str>, Series>,
+    /// The most recent `local_now_ms` at which a new sample or new publication
+    /// authority arrived. Tracks ingest time, not sample timestamp, so a provider
+    /// whose relay re-serves old samples without new ones still goes idle.
+    touched_ms: i64,
 }
 
 /// A millisecond clock that reads a given value at its start and from then on
@@ -283,11 +319,23 @@ pub struct LoadStore {
     /// owner. Keying every relayed site on the one local owner would exhaust the
     /// cap at a few dozen sites.
     owner_providers: DashMap<Box<str>, usize>,
-    /// Count of admitted providers, for the global cap. Providers are retained,
-    /// never evicted, so this only grows. An atomic check-and-increment bounds it
-    /// exactly under concurrent pollers, which a `providers.len()` check followed
-    /// by a separate insert cannot.
+    /// Count of admitted providers, for the global cap. An idle provider is evicted
+    /// and its slot released, so this falls as well as grows. An atomic
+    /// check-and-increment bounds it exactly under concurrent pollers, which a
+    /// `providers.len()` check followed by a separate insert cannot.
     admitted: AtomicUsize,
+    /// When the store was last swept for idle providers, on the ingest clock;
+    /// `i64::MIN` until it has been.
+    swept_ms: AtomicI64,
+    /// Highest UID and generation seen for each provider key, persisted through
+    /// eviction so a low-generation replay of an evicted provider is refused.
+    /// Bounded at [`MAX_PROVIDERS`] via an atomic check-and-increment on
+    /// [`Self::fence_admitted`]; once full, new keys are not tracked and
+    /// rollback protection for them is best-effort.
+    generation_fences: DashMap<Box<str>, (String, u64)>,
+    /// Count of entries in [`Self::generation_fences`], bounded the same way
+    /// as [`Self::admitted`] so the check and insert cannot race past the cap.
+    fence_admitted: AtomicUsize,
     /// Retention per series.
     window: Duration,
     /// How same-instant lines of one metric under different labels combine.
@@ -323,6 +371,9 @@ impl LoadStore {
             providers: DashMap::new(),
             owner_providers: DashMap::new(),
             admitted: AtomicUsize::new(0),
+            swept_ms: AtomicI64::new(i64::MIN),
+            generation_fences: DashMap::new(),
+            fence_admitted: AtomicUsize::new(0),
             window,
             combine,
             local_site: None,
@@ -519,7 +570,8 @@ impl LoadStore {
     ///
     /// New-provider admission is atomic against both caps, so concurrent pollers
     /// cannot drive the retained-provider count past the global or per-owner
-    /// bound.
+    /// bound. Providers idle for a retention window are evicted first, at most
+    /// once per second, so a departed provider's slot is free for a new one.
     ///
     /// Returns what was kept and what was dropped, by reason.
     pub fn ingest_at(&self, text: &str, reference_ms: i64, local_now_ms: i64, owner: &str) -> Ingested {
@@ -531,6 +583,9 @@ impl LoadStore {
         };
         if scrape.local {
             self.relay_heard_ms.fetch_max(local_now_ms, Ordering::AcqRel);
+        }
+        if self.sweep_due(local_now_ms) {
+            self.evict_idle(local_now_ms);
         }
         if let Some(max_age_ms) = self.revision_max_age_ms {
             return self.ingest_guarded(text, &scrape, max_age_ms);
@@ -572,7 +627,10 @@ impl LoadStore {
         let combine = (self.combine)(observation.metric);
         match self.providers.entry(key) {
             Entry::Occupied(mut occupied) => {
-                push_observation(occupied.get_mut(), &observation, combine, self.window);
+                let provider = occupied.get_mut();
+                if push_observation(provider, &observation, combine, self.window) {
+                    provider.touched_ms = provider.touched_ms.max(scrape.local_now_ms);
+                }
             },
             Entry::Vacant(vacant) => {
                 // A new key: admit it against both caps while its shard is
@@ -581,7 +639,10 @@ impl LoadStore {
                 if !self.admit_new_provider(site) {
                     return Err(Dropped::Capped);
                 }
-                let mut provider = Provider::default();
+                let mut provider = Provider {
+                    touched_ms: scrape.local_now_ms,
+                    ..Provider::default()
+                };
                 push_observation(&mut provider, &observation, combine, self.window);
                 vacant.insert(provider);
             },
@@ -607,6 +668,83 @@ impl LoadStore {
     #[must_use]
     pub fn timeline_ms(&self) -> i64 {
         self.timeline.now_ms()
+    }
+
+    /// Whether an idle sweep is due at `now_ms`, claiming it for the caller so
+    /// concurrent pollers sweep once.
+    fn sweep_due(&self, now_ms: i64) -> bool {
+        let last = self.swept_ms.load(Ordering::Acquire);
+        now_ms.saturating_sub(last) >= SWEEP_INTERVAL_MS
+            && self
+                .swept_ms
+                .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+
+    /// Evict what has been idle for a retention window as of `now_ms`, returning
+    /// how many providers were evicted.
+    ///
+    /// A series whose newest sample is older than the window is dropped. A
+    /// provider is evicted, releasing its global and per-site slots, when it has
+    /// taken no new sample and no new publication authority in that time. A
+    /// generation fence keyed by provider key survives eviction, so a
+    /// low-generation replay of an evicted provider is refused. A site's
+    /// publication fence (the order of its newest batch) also survives.
+    /// The sweep never takes a slot from a provider still being fed, so a live
+    /// provider is not displaced by newcomers.
+    ///
+    /// The ingest path calls this itself; a caller may as well.
+    pub(crate) fn evict_idle(&self, now_ms: i64) -> usize {
+        let Ok(window_ms) = i64::try_from(self.window.as_millis()) else {
+            return 0;
+        };
+        let cutoff = now_ms.saturating_sub(window_ms);
+        let mut evicted = 0_usize;
+        self.providers.retain(|key, provider| {
+            provider
+                .metrics
+                .retain(|_, series| series.samples.last().is_some_and(|sample| sample.at_ms >= cutoff));
+            if provider.touched_ms >= cutoff {
+                return true;
+            }
+            // Persist the generation fence before the provider entry is dropped.
+            if let Some((uid, generation)) = provider.generation_fence() {
+                if let Some(mut held) = self.generation_fences.get_mut(key.as_ref()) {
+                    if generation >= held.1 {
+                        held.0.clear();
+                        held.0.push_str(uid);
+                        held.1 = generation;
+                    }
+                } else if self
+                    .fence_admitted
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                        (count < MAX_PROVIDERS).then(|| count.saturating_add(1))
+                    })
+                    .is_ok()
+                {
+                    self.generation_fences.insert(key.clone(), (uid.to_owned(), generation));
+                }
+            }
+            if let Some((site, _)) = key.split_once('/') {
+                self.release_provider(site);
+            } else {
+                debug_assert!(false, "provider key has no '/': {key}");
+            }
+            evicted = evicted.saturating_add(1);
+            false
+        });
+        evicted
+    }
+
+    /// Give back the global and per-owner slot of one evicted provider.
+    fn release_provider(&self, owner: &str) {
+        let _previous = self.admitted.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+            Some(count.saturating_sub(1))
+        });
+        if let Some(mut held) = self.owner_providers.get_mut(owner) {
+            *held = held.saturating_sub(1);
+        }
+        self.owner_providers.remove_if(owner, |_, held| *held == 0);
     }
 
     /// Reserve a global and a per-owner slot for one new provider, atomically.
@@ -640,15 +778,26 @@ impl LoadStore {
 /// names it holds. A known metric neither re-hashes nor allocates. A new metric
 /// owns its name only if it fits under the per-provider cap, which bounds a peer
 /// flooding unique names.
-fn push_observation(provider: &mut Provider, observation: &Observation<'_>, combine: Combine, window: Duration) {
+///
+/// Returns `true` when a new sample was appended to any series (not a fold or
+/// a no-op), so the caller can decide whether to update `touched_ms`.
+fn push_observation(
+    provider: &mut Provider,
+    observation: &Observation<'_>,
+    combine: Combine,
+    window: Duration,
+) -> bool {
     if let Some(series) = provider.metrics.get_mut(observation.metric) {
-        series.push(observation, combine, window);
+        series.push(observation, combine, window)
     } else if provider.metrics.len() < MAX_METRICS_PER_PROVIDER {
         provider
             .metrics
             .entry(observation.metric.into())
             .or_default()
             .push(observation, combine, window);
+        true
+    } else {
+        false
     }
 }
 
@@ -819,12 +968,18 @@ mod tests {
 
     const QUEUE: &str = "inference_pool_average_queue_size";
 
+    const WINDOW_MS: i64 = 300_000;
+
     fn line(site: &str, cluster: &str, value: f64, at_ms: i64) -> String {
         format!(r#"{QUEUE}{{grid_site="{site}",grid_provider="{cluster}"}} {value} {at_ms}"#)
     }
 
     fn store() -> LoadStore {
         LoadStore::new(Duration::from_secs(300))
+    }
+
+    fn ingest_fresh(store: &LoadStore, owner: &str, cluster: &str, now_ms: i64) {
+        store.ingest_at(&line(owner, cluster, 1.0, now_ms), now_ms, now_ms, owner);
     }
 
     #[test]
@@ -1221,6 +1376,147 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_provider_frees_its_slot_at_the_global_cap() {
+        let store = store();
+        for idx in 0..MAX_PROVIDERS {
+            let owner = format!("site-{idx}");
+            ingest_fresh(&store, &owner, "pool-a", NO_SKEW_NOW_MS);
+        }
+        assert_eq!(store.provider_count(), MAX_PROVIDERS, "filled to the global cap");
+        ingest_fresh(&store, "late", "pool-a", NO_SKEW_NOW_MS + 1);
+        assert!(
+            store.latest(&LoadStore::key("late", "pool-a"), QUEUE).is_none(),
+            "live providers still hold every slot, so a newcomer is refused"
+        );
+        ingest_fresh(&store, "late", "pool-a", NO_SKEW_NOW_MS + WINDOW_MS + 2_000);
+        assert!(
+            store.latest(&LoadStore::key("late", "pool-a"), QUEUE).is_some(),
+            "a newcomer is admitted once the idle providers are evicted"
+        );
+        assert_eq!(store.provider_count(), 1, "every idle provider was evicted");
+    }
+
+    #[test]
+    fn an_idle_provider_frees_its_slot_under_the_per_site_cap() {
+        let store = store();
+        for idx in 0..MAX_PROVIDERS_PER_OWNER {
+            ingest_fresh(&store, "east", &format!("pool-{idx}"), NO_SKEW_NOW_MS);
+        }
+        let later = NO_SKEW_NOW_MS + WINDOW_MS + 2_000;
+        ingest_fresh(&store, "east", "fresh", later);
+        assert_eq!(store.provider_count(), 1, "the site's idle providers made room");
+        assert!(
+            store.latest(&LoadStore::key("east", "fresh"), QUEUE).is_some(),
+            "the new provider took a freed slot"
+        );
+    }
+
+    #[test]
+    fn a_provider_still_fed_keeps_its_slot_against_a_flood() {
+        let store = store();
+        for idx in 0..MAX_PROVIDERS_PER_OWNER {
+            ingest_fresh(&store, "east", &format!("pool-{idx}"), NO_SKEW_NOW_MS);
+        }
+        let mut now = NO_SKEW_NOW_MS;
+        while now < NO_SKEW_NOW_MS + 2 * WINDOW_MS {
+            now += WINDOW_MS / 4;
+            for idx in 0..MAX_PROVIDERS_PER_OWNER {
+                ingest_fresh(&store, "east", &format!("pool-{idx}"), now);
+            }
+            ingest_fresh(&store, "east", "intruder", now);
+        }
+        assert_eq!(
+            store.provider_count(),
+            MAX_PROVIDERS_PER_OWNER,
+            "a flood does not displace providers that keep reporting"
+        );
+        assert!(
+            store.latest(&LoadStore::key("east", "intruder"), QUEUE).is_none(),
+            "the newcomer stays refused while every held provider is live"
+        );
+    }
+
+    #[test]
+    fn evict_idle_releases_both_counts_and_reports_how_many() {
+        let store = store();
+        for idx in 0..3 {
+            ingest_fresh(&store, "east", &format!("pool-{idx}"), NO_SKEW_NOW_MS);
+        }
+        assert_eq!(
+            store.evict_idle(NO_SKEW_NOW_MS + WINDOW_MS),
+            0,
+            "nothing is idle at the edge of the window"
+        );
+        assert_eq!(
+            store.evict_idle(NO_SKEW_NOW_MS + WINDOW_MS + 1),
+            3,
+            "all three are idle just past it"
+        );
+        assert_eq!(store.provider_count(), 0, "the providers are gone");
+        assert_eq!(
+            store.admitted.load(Ordering::SeqCst),
+            0,
+            "the global slots were released"
+        );
+        assert!(store.owner_providers.is_empty(), "the site's count was released");
+        for idx in 0..MAX_PROVIDERS_PER_OWNER {
+            ingest_fresh(&store, "east", &format!("again-{idx}"), NO_SKEW_NOW_MS + WINDOW_MS + 2);
+        }
+        assert_eq!(
+            store.provider_count(),
+            MAX_PROVIDERS_PER_OWNER,
+            "the whole per-site budget is available again"
+        );
+    }
+
+    #[test]
+    fn an_idle_series_is_pruned_while_its_provider_stays() {
+        let store = store();
+        let stale = format!(r#"other_metric{{grid_site="east",grid_provider="pool-a"}} 1 {NO_SKEW_NOW_MS}"#);
+        store.ingest_at(&stale, NO_SKEW_NOW_MS, NO_SKEW_NOW_MS, "east");
+        let later = NO_SKEW_NOW_MS + WINDOW_MS + 2_000;
+        ingest_fresh(&store, "east", "pool-a", later);
+        let key = LoadStore::key("east", "pool-a");
+        assert!(
+            store.latest(&key, "other_metric").is_none(),
+            "the idle series was pruned"
+        );
+        assert!(
+            store.latest(&key, QUEUE).is_some(),
+            "the live series and provider remain"
+        );
+    }
+
+    #[test]
+    fn a_sweep_runs_at_most_once_per_interval() {
+        let store = store();
+        assert!(store.sweep_due(NO_SKEW_NOW_MS), "the first sweep is due");
+        assert!(
+            !store.sweep_due(NO_SKEW_NOW_MS + SWEEP_INTERVAL_MS - 1),
+            "a second inside the interval is not"
+        );
+        assert!(
+            store.sweep_due(NO_SKEW_NOW_MS + SWEEP_INTERVAL_MS),
+            "one at the interval is"
+        );
+    }
+
+    #[test]
+    fn a_re_served_line_does_not_keep_a_provider_alive() {
+        let store = store();
+        let first_ms = NO_SKEW_NOW_MS;
+        let reserve_ms = first_ms + WINDOW_MS / 2;
+        ingest_fresh(&store, "east", "pool-a", first_ms);
+        let stale_line = line("east", "pool-a", 1.0, first_ms);
+        store.ingest_at(&stale_line, first_ms, reserve_ms, "east");
+        assert_eq!(
+            store.evict_idle(first_ms + WINDOW_MS + 1),
+            1,
+            "re-serving a folded sample earns no new lease"
+        );
+    }
+
+    #[test]
     fn a_series_is_bounded_by_the_sample_cap() {
         // A flood of strictly-increasing in-window stamps would otherwise grow the
         // series unbounded; the count cap drops the oldest and keeps the newest.
@@ -1360,6 +1656,7 @@ mod tests {
                 mismatched: 1,
                 capped: 0,
                 unparsed: 1,
+                refused: 0,
             }
         );
         assert_eq!(tally.dropped().iter().map(|(_, count)| count).sum::<u64>(), 3);

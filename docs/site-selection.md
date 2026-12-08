@@ -130,9 +130,10 @@ provider batches in `grid_signals_relay_provider_batches_omitted_total{store,rea
 target/row summaries in `grid_signals_relay_truncated_total{store,cut}`, including omitted
 poll-round rows as `store="rounds",cut="line"`), and
 `grid_signals_ingest_dropped_total{reason}` (skew,
-site_mismatch, cap, parse) for rows the operator served that the gateway
+site_mismatch, cap, parse, refused) for rows the operator served that the gateway
 refused. `skew` is a row stamped more than a second past the operator's `Date`
-or more than a day before it. The gateway logs once when the poll starts
+or more than a day before it. `refused` counts batches that the generation
+fence rejected as a lower-generation replay of an evicted provider. The gateway logs once when the poll starts
 failing and once when it recovers.
 
 ## Symptoms

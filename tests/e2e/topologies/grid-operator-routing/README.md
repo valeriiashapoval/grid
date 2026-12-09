@@ -90,7 +90,16 @@ the Grid HEAD and source fingerprint (including untracked source files), the
 resolved Forge config, selected image references/local IDs, and ready Pod
 imageIDs. Probe observations retain the HTTP status and Grid/backend
 attribution. Provider failure and demotion logs are bounded to each outage
-phase using an RFC3339 start time and captured Gateway Pod identity.
+phase using an RFC3339 start time and captured Gateway Pod identity. Failure
+diagnostics keep a bounded window of each component log: the last 1000 lines,
+capped at 1 MiB, from the Gateway and the operator.
+
+Before it exits, the runner scans every file in `EVIDENCE_DIR` for credential
+material: PEM private keys and certificates, bearer tokens, and long
+`client_secret`, `private_key`, `access_token`, or `api_key` values. A match
+fails the run, even one whose phases passed, and the `credential_scan`
+observation names each file and the kind of material, never the matched
+content. A clean scan records `PASS: no credential material in evidence`.
 
 A passing run requires all of the following:
 

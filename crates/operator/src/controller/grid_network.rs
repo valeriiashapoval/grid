@@ -3531,9 +3531,13 @@ async fn reconcile_routing_overlay_inner(
             continue;
         }
         let render = match render_overlay_for_gateway(&overlay, network, gw_ref) {
-            Ok(r) => r,
+            Ok(r) => {
+                crate::logging::overlay_rendered(&r.revision_hex);
+                r
+            },
             Err(error) => {
-                tracing::warn!(
+                crate::logging::overlay_render_failed();
+                tracing::debug!(
                     network = network_name,
                     gateway = %gw_ref.name,
                     error = %error,
@@ -6160,6 +6164,7 @@ async fn distribute_overlay_configmap(
     if let Ok(existing) = api.get(&render.config_map_name).await
         && overlay_configmap_matches(&existing, &cm, &render.revision_hex)
     {
+        crate::logging::overlay_distributed(&render.revision_hex, false);
         tracing::debug!(
             cm_name = %render.config_map_name,
             revision = %render.revision_hex,
@@ -6178,7 +6183,8 @@ async fn distribute_overlay_configmap(
 
     let resource_version = applied.metadata.resource_version.unwrap_or_default();
 
-    info!(
+    crate::logging::overlay_distributed(&render.revision_hex, true);
+    tracing::debug!(
         cm_name = %render.config_map_name,
         revision = %render.revision_hex,
         resource_version = %resource_version,

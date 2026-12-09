@@ -1,0 +1,39 @@
+suite: overlay stale threshold
+templates:
+  - templates/deployment.yaml
+tests:
+  - it: leaves the stale threshold off by default so the pod template does not change on upgrade
+    set:
+      grid: {networkName: grid, siteName: a}
+      overlay: {configMapName: ov, sidecar: {enabled: true}}
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "overlay-sync")].args
+          content: "--stale-after-secs"
+
+  - it: passes a chosen threshold to the sidecar
+    set:
+      grid: {networkName: grid, siteName: a}
+      overlay: {configMapName: ov, sidecar: {enabled: true, staleAfterSeconds: 300}}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "overlay-sync")].args
+          content: "--stale-after-secs"
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "overlay-sync")].args
+          content: "300"
+
+  - it: keeps the threshold off the one-shot init container
+    set:
+      grid: {networkName: grid, siteName: a}
+      overlay: {configMapName: ov, sidecar: {enabled: true, staleAfterSeconds: 300}}
+    asserts:
+      - notContains:
+          path: spec.template.spec.initContainers[?(@.name == "overlay-sync-init")].args
+          content: "--stale-after-secs"
+
+  - it: rejects a negative threshold
+    set:
+      overlay: {configMapName: ov, sidecar: {enabled: true, staleAfterSeconds: -1}}
+    asserts:
+      - failedTemplate: {}

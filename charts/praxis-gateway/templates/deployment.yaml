@@ -154,10 +154,17 @@ spec:
         - name: overlay-sync
           image: {{ include "praxis-gateway.overlaySyncImage" . }}
           imagePullPolicy: {{ .Values.overlay.sidecar.image.pullPolicy | quote }}
-          {{- with include "praxis-gateway.rustLog" . }}
+          {{- $rustLog := include "praxis-gateway.rustLog" . }}
+          {{- if or $rustLog .Values.overlay.sidecar.logFormat }}
           env:
+            {{- with $rustLog }}
             - name: RUST_LOG
               value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.overlay.sidecar.logFormat }}
+            - name: GRID_LOG_FORMAT
+              value: {{ . | quote }}
+            {{- end }}
           {{- end }}
           args:
             - "--namespace"
@@ -176,6 +183,10 @@ spec:
             - {{ .Values.grid.siteName | quote }}
             - "--health-addr"
             - "0.0.0.0:9091"
+            {{- with .Values.overlay.sidecar.staleAfterSeconds }}
+            - "--stale-after-secs"
+            - {{ . | quote }}
+            {{- end }}
           securityContext:
             runAsNonRoot: true
             allowPrivilegeEscalation: false

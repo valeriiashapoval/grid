@@ -23,6 +23,7 @@ use kube::{
 
 use crate::{
     atomic_file,
+    events::{self, Accepted, ReasonCode},
     metrics::Metrics,
     status::SharedStatus,
     validation::{self, ExpectedScope, RejectionReason},
@@ -50,6 +51,8 @@ pub(crate) struct WatcherConfig {
     pub(crate) expected_scope: ExpectedScope,
     /// Maximum payload size in bytes.
     pub(crate) max_payload_bytes: usize,
+    /// How long a degraded overlay may be served before it counts as stale; `None` turns this off.
+    pub(crate) stale_after: Option<Duration>,
 }
 
 /// Result of processing one `ConfigMap` event.
@@ -81,11 +84,15 @@ pub(crate) fn restore_last_known_good(config: &WatcherConfig, status: &SharedSta
                 reason = "overlay payloads are well under f64 mantissa range"
             )]
             metrics.payload_bytes.set(raw.len() as f64);
-            tracing::info!(revision = %validated.revision, "last-known-good overlay restored");
+            events::reload_accepted(
+                &config.expected_scope.local_site,
+                &validated.revision,
+                Accepted::Restored,
+            );
             true
         },
         Err(e) => {
-            tracing::warn!(reason = %e.reason, "existing overlay rejected during startup");
+            record_rejection(ReasonCode::Validation(e.reason), config, status, metrics);
             false
         },
     }
@@ -133,7 +140,8 @@ fn record_initial_get_failure(
     reason: &str,
     error: &(dyn std::fmt::Display + Send + Sync + 'static),
 ) {
-    tracing::warn!(config_map = %config.config_map_name, error = %error, "initial GET failed");
+    tracing::warn!(config_map = %config.config_map_name, reason_code = reason, "initial GET failed");
+    tracing::debug!(error = %error, "initial GET error");
     status.mark_degraded(reason);
     metrics.degraded.set(1);
     metrics.events_total.with_label_values(&["error", reason]).inc();
@@ -232,7 +240,11 @@ fn record_stream_outcome(result: &Result<(), watcher::Error>, status: &SharedSta
                 .inc();
         },
         Err(e) => {
-            tracing::warn!(error = %e, "overlay_watch_reconnected: stream error");
+            tracing::warn!(
+                reason_code = "api_unavailable",
+                "overlay_watch_reconnected: stream error"
+            );
+            tracing::debug!(error = %e, "watch stream error");
             metrics
                 .watch_reconnects_total
                 .with_label_values(&["stream_error"])
@@ -280,7 +292,6 @@ fn process_configmap(
     metrics: &Arc<Metrics>,
 ) -> ProcessOutcome {
     let Some(raw) = extract_data(cm, &config.data_key) else {
-        tracing::warn!(key = %config.data_key, "overlay_rejected: missing data key");
         metrics
             .validation_failures_total
             .with_label_values(&["missing_key"])
@@ -289,8 +300,7 @@ fn process_configmap(
             .events_total
             .with_label_values(&["rejected", "missing_key"])
             .inc();
-        status.mark_degraded("missing_key");
-        metrics.degraded.set(1);
+        record_rejection(ReasonCode::MissingKey, config, status, metrics);
         return ProcessOutcome::Rejected;
     };
 
@@ -311,7 +321,7 @@ fn process_configmap(
             }
         },
         Err(e) => {
-            if handle_validation_error(e, status, metrics) {
+            if handle_validation_error(e, config, status, metrics) {
                 ProcessOutcome::Unchanged
             } else {
                 ProcessOutcome::Rejected
@@ -330,7 +340,7 @@ fn handle_validated(
     status.record_observed(&validated.revision);
     record_timestamp(&metrics.last_observed_timestamp);
 
-    tracing::info!(
+    tracing::debug!(
         revision = %validated.revision,
         bytes = validated.raw_bytes.len(),
         "overlay_validated"
@@ -342,7 +352,7 @@ fn handle_validated(
             true
         },
         Err(e) => {
-            record_write_failure(e, status, metrics);
+            record_write_failure(e, config, status, metrics);
             false
         },
     }
@@ -356,12 +366,17 @@ fn record_write_success(
     metrics: &Arc<Metrics>,
     bytes_written: usize,
 ) {
-    tracing::info!(
+    tracing::debug!(
         revision = %validated.revision,
         path = %config.output_path.display(),
         "overlay_written"
     );
     status.record_written(&validated.revision);
+    events::reload_accepted(
+        &config.expected_scope.local_site,
+        &validated.revision,
+        Accepted::Written,
+    );
     record_timestamp(&metrics.last_write_timestamp);
     #[expect(
         clippy::cast_precision_loss,
@@ -371,41 +386,106 @@ fn record_write_success(
     metrics.payload_bytes.set(bytes_f64);
     metrics.ready.set(1);
     metrics.degraded.set(0);
+    metrics.last_update_rejected.set(0);
+    metrics.overlay_age_seconds.set(0.0);
     metrics.file_writes_total.with_label_values(&["success"]).inc();
     metrics.events_total.with_label_values(&["accepted", "valid"]).inc();
 }
 
 /// Update status and metrics after a write failure.
-fn record_write_failure(e: &atomic_file::AtomicWriteError, status: &SharedStatus, metrics: &Arc<Metrics>) {
-    tracing::error!(error = %e, "overlay write failed: retaining last-known-good");
+fn record_write_failure(
+    e: &atomic_file::AtomicWriteError,
+    config: &WatcherConfig,
+    status: &SharedStatus,
+    metrics: &Arc<Metrics>,
+) {
+    tracing::debug!(error = %e, "overlay write error");
     metrics.file_writes_total.with_label_values(&["failure"]).inc();
     metrics.events_total.with_label_values(&["error", "write_failed"]).inc();
-    status.mark_degraded("write_failed");
-    metrics.degraded.set(1);
+    record_rejection(ReasonCode::WriteFailed, config, status, metrics);
 }
 
-/// Log and record a validation rejection.
-fn handle_validation_error(e: &validation::ValidationError, status: &SharedStatus, metrics: &Arc<Metrics>) -> bool {
-    let reason_str = e.reason.to_string();
+/// Record a validation outcome: `true` for a source that matches the served revision.
+///
+/// A rejection is logged by its bounded reason code alone. The validation
+/// detail can quote the rejected payload, so it is never written to the log.
+fn handle_validation_error(
+    e: &validation::ValidationError,
+    config: &WatcherConfig,
+    status: &SharedStatus,
+    metrics: &Arc<Metrics>,
+) -> bool {
+    let reason_str = e.reason.as_str();
 
     if matches!(e.reason, RejectionReason::Unchanged) {
-        tracing::debug!(reason = %reason_str, "overlay_unchanged");
-        metrics
-            .events_total
-            .with_label_values(&["unchanged", &reason_str])
-            .inc();
+        tracing::debug!(reason = reason_str, "overlay_unchanged");
+        metrics.events_total.with_label_values(&["unchanged", reason_str]).inc();
+        metrics.last_update_rejected.set(0);
         true
     } else {
-        tracing::warn!(reason = %reason_str, detail = %e.detail, "overlay_rejected");
-        metrics
-            .validation_failures_total
-            .with_label_values(&[&reason_str])
-            .inc();
-        metrics.events_total.with_label_values(&["rejected", &reason_str]).inc();
-        status.mark_degraded(&reason_str);
-        metrics.degraded.set(1);
+        metrics.validation_failures_total.with_label_values(&[reason_str]).inc();
+        metrics.events_total.with_label_values(&["rejected", reason_str]).inc();
+        record_rejection(ReasonCode::Validation(e.reason), config, status, metrics);
         false
     }
+}
+
+/// One refused update, exposed the same way everywhere: the rejection event,
+/// the `last_update_rejected` and `degraded` gauges, and a degraded status
+/// naming the reason. The served revision and file are left as they are.
+fn record_rejection(reason: ReasonCode, config: &WatcherConfig, status: &SharedStatus, metrics: &Arc<Metrics>) {
+    let retained = status.written_revision();
+    events::reload_rejected(&config.expected_scope.local_site, reason, retained.as_deref());
+    status.record_rejected(reason.as_str());
+    metrics.degraded.set(1);
+    metrics.last_update_rejected.set(1);
+}
+
+// ---------------------------------------------------------------------------
+// Staleness
+// ---------------------------------------------------------------------------
+
+/// How often the stale monitor looks at the served overlay.
+const STALE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Refresh the overlay age and report staleness transitions until cancelled.
+#[expect(clippy::infinite_loop, reason = "sidecar runs until externally cancelled")]
+pub(crate) async fn run_stale_monitor(config: &WatcherConfig, status: &SharedStatus, metrics: &Arc<Metrics>) {
+    let mut was_stale = false;
+    loop {
+        tokio::time::sleep(STALE_CHECK_INTERVAL).await;
+        was_stale = check_stale(config, status, metrics, SystemTime::now(), was_stale);
+    }
+}
+
+/// Update the age and stale gauges as of `now`, logging a change from
+/// `was_stale`. Returns whether the served overlay is stale now.
+pub(crate) fn check_stale(
+    config: &WatcherConfig,
+    status: &SharedStatus,
+    metrics: &Arc<Metrics>,
+    now: SystemTime,
+    was_stale: bool,
+) -> bool {
+    if let Some(age) = status.overlay_age(now) {
+        metrics.overlay_age_seconds.set(age.as_secs_f64());
+    }
+    let site = &config.expected_scope.local_site;
+    let stale = status.stale(now, config.stale_after);
+    match (&stale, was_stale) {
+        (Some(snapshot), false) => {
+            events::became_stale(site, snapshot.revision.as_deref(), snapshot.age.as_secs());
+            metrics.stale.set(1);
+            metrics.ready.set(0);
+        },
+        (None, true) => {
+            events::stale_recovered(site, status.written_revision().as_deref());
+            metrics.stale.set(0);
+            metrics.ready.set(i64::from(status.is_ready()));
+        },
+        _ => {},
+    }
+    stale.is_some()
 }
 
 // ---------------------------------------------------------------------------
@@ -476,6 +556,7 @@ mod tests {
                 local_site: "site-a".to_owned(),
             },
             max_payload_bytes: 1_048_576,
+            stale_after: None,
         }
     }
 
@@ -637,6 +718,20 @@ mod tests {
 
         assert!(!restore_last_known_good(&config, &status, &metrics));
         assert!(!status.is_ready());
+        assert_eq!(
+            metrics.last_update_rejected.get(),
+            1,
+            "a malformed startup file is counted as a rejection"
+        );
+        assert_eq!(
+            metrics.degraded.get(),
+            1,
+            "a malformed startup file marks the sidecar degraded"
+        );
+        assert!(
+            status.to_response().last_rejection_reason().is_some(),
+            "a malformed startup file sets last_rejection_reason"
+        );
     }
 
     #[test]
@@ -885,5 +980,280 @@ mod tests {
             "a timed-out initial GET must enter the retry path instead of hanging",
         );
         assert_eq!(metrics.degraded.get(), 1);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Last-known-good contract
+    // ---------------------------------------------------------------------------
+
+    fn cm_with(json: String) -> ConfigMap {
+        ConfigMap {
+            data: Some(BTreeMap::from([("routing-overlay.json".to_owned(), json)])),
+            ..Default::default()
+        }
+    }
+
+    /// Credential, endpoint, and header material a rejected update may carry.
+    const SENSITIVE: [&str; 6] = [
+        "sk-fixture-api-key",
+        "Bearer fixture-token",
+        "10.42.0.17:8443",
+        "-----BEGIN PRIVATE KEY-----",
+        "anthropic-token",
+        "fixture-prompt-text",
+    ];
+
+    /// A malformed update that quotes every [`SENSITIVE`] value.
+    fn sensitive_malformed_update() -> String {
+        format!(
+            "{{\"authorization\": \"{}\", \"api_key\": \"{}\", \"endpoint\": \"{}\", \"tls\": \"{}\", \"secretRef\": \"{}\", \"prompt\": \"{}\", ",
+            SENSITIVE[1], SENSITIVE[0], SENSITIVE[2], SENSITIVE[3], SENSITIVE[4], SENSITIVE[5]
+        )
+    }
+
+    /// A well-formed update whose field types are wrong, so the parse error can quote them.
+    fn sensitive_mistyped_update() -> String {
+        format!(
+            "{{\"schema_version\": \"{}\", \"revision\": \"{}\", \"scope\": \"{}\"}}",
+            SENSITIVE[0], SENSITIVE[1], SENSITIVE[2]
+        )
+    }
+
+    fn json_lines(out: &str) -> Vec<serde_json::Value> {
+        out.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+
+    #[test]
+    fn valid_reload_logs_acceptance_and_advances_the_serving_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("routing-overlay.json");
+        let config = test_config(out.clone());
+        let status = SharedStatus::new("ns", "cm", "key");
+        let metrics = Arc::new(Metrics::new());
+        let json = valid_envelope_json(&config.expected_scope);
+
+        let logs = crate::logging::capture::json_logs("info", || {
+            handle_event(Event::Apply(cm_with(json.clone())), &config, &status, &metrics);
+        });
+
+        let revision = status.written_revision().expect("serving revision");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), json);
+        assert_eq!(metrics.ready.get(), 1);
+        assert_eq!(metrics.last_update_rejected.get(), 0);
+        assert_eq!(metrics.events_total.with_label_values(&["accepted", "valid"]).get(), 1);
+        let lines = json_lines(&logs);
+        assert_eq!(lines.len(), 1, "{logs}");
+        assert_eq!(lines[0]["event"], events::RELOAD_ACCEPTED);
+        assert_eq!(lines[0]["result"], "written");
+        assert_eq!(lines[0]["site"], "site-a");
+        assert_eq!(lines[0]["overlay_revision"], revision.as_str());
+    }
+
+    #[test]
+    fn invalid_reload_retains_last_known_good_across_logs_metric_and_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("routing-overlay.json");
+        let config = test_config(out.clone());
+        let status = SharedStatus::new("ns", "cm", "key");
+        let metrics = Arc::new(Metrics::new());
+        let json = valid_envelope_json(&config.expected_scope);
+        handle_event(Event::Apply(cm_with(json.clone())), &config, &status, &metrics);
+        let served = status.written_revision().unwrap();
+
+        let logs = crate::logging::capture::json_logs("info", || {
+            handle_event(Event::Apply(cm_with("{bad".to_owned())), &config, &status, &metrics);
+        });
+
+        assert_eq!(status.written_revision().as_deref(), Some(served.as_str()));
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            json,
+            "the served file is untouched"
+        );
+        assert!(
+            status.is_ready_at(SystemTime::now(), None),
+            "the last-known-good overlay keeps serving"
+        );
+        assert_eq!(metrics.last_update_rejected.get(), 1);
+        assert_eq!(metrics.degraded.get(), 1);
+        assert_eq!(
+            metrics.events_total.with_label_values(&["rejected", "malformed"]).get(),
+            1
+        );
+        let response = status.to_response();
+        assert_eq!(response.last_rejection_reason(), Some("malformed"));
+        let lines = json_lines(&logs);
+        assert_eq!(lines.len(), 1, "{logs}");
+        assert_eq!(lines[0]["event"], events::RELOAD_REJECTED);
+        assert_eq!(lines[0]["reason_code"], "malformed");
+        assert_eq!(lines[0]["retained_revision"], served.as_str());
+        assert_eq!(lines[0]["level"], "WARN");
+
+        handle_event(Event::Apply(cm_with(json)), &config, &status, &metrics);
+        assert_eq!(
+            metrics.last_update_rejected.get(),
+            0,
+            "a valid source clears the rejection"
+        );
+        assert!(status.to_response().last_rejection_reason().is_none());
+    }
+
+    #[test]
+    fn unsupported_and_incomplete_updates_are_rejected_by_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path().join("routing-overlay.json"));
+        let status = SharedStatus::new("ns", "cm", "key");
+        let metrics = Arc::new(Metrics::new());
+        let valid = valid_envelope_json(&config.expected_scope);
+        handle_event(Event::Apply(cm_with(valid.clone())), &config, &status, &metrics);
+        let unsupported = valid.replace("\"schema_version\": \"1.0.0\"", "\"schema_version\": \"9.0.0\"");
+        assert_ne!(unsupported, valid);
+        let incomplete = ConfigMap {
+            data: Some(BTreeMap::new()),
+            ..Default::default()
+        };
+
+        let logs = crate::logging::capture::json_logs("info", || {
+            handle_event(Event::Apply(cm_with(unsupported)), &config, &status, &metrics);
+            handle_event(Event::Apply(incomplete), &config, &status, &metrics);
+        });
+
+        let codes: Vec<String> = json_lines(&logs)
+            .iter()
+            .map(|line| line["reason_code"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(codes, ["unsupported_schema", "missing_key"], "{logs}");
+        assert!(status.is_ready());
+    }
+
+    #[test]
+    fn cold_start_rejection_stays_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("routing-overlay.json");
+        let config = test_config(out.clone());
+        let status = SharedStatus::new("ns", "cm", "key");
+        let metrics = Arc::new(Metrics::new());
+
+        handle_event(Event::Apply(cm_with("{bad".to_owned())), &config, &status, &metrics);
+
+        assert!(!status.is_ready_at(SystemTime::now(), Some(Duration::from_secs(1))));
+        assert!(!out.exists(), "nothing is published without a valid overlay");
+        assert_eq!(metrics.ready.get(), 0);
+        assert_eq!(metrics.last_update_rejected.get(), 1);
+        assert!(!restore_last_known_good(&config, &status, &metrics));
+    }
+
+    #[test]
+    fn stale_threshold_reports_unready_then_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let threshold = Some(Duration::from_secs(30));
+        let config = WatcherConfig {
+            stale_after: threshold,
+            ..test_config(dir.path().join("routing-overlay.json"))
+        };
+        let status = SharedStatus::new("ns", "cm", "key");
+        let metrics = Arc::new(Metrics::new());
+        let json = valid_envelope_json(&config.expected_scope);
+        handle_event(Event::Apply(cm_with(json.clone())), &config, &status, &metrics);
+        handle_event(Event::Delete(cm_with(json.clone())), &config, &status, &metrics);
+        let later = SystemTime::now() + Duration::from_secs(31);
+
+        let logs = crate::logging::capture::json_logs("info", || {
+            assert!(!check_stale(&config, &status, &metrics, SystemTime::now(), false));
+            assert!(check_stale(&config, &status, &metrics, later, false));
+            assert!(check_stale(&config, &status, &metrics, later, true), "logged once");
+        });
+
+        assert_eq!(metrics.stale.get(), 1);
+        assert_eq!(metrics.ready.get(), 0);
+        assert!(metrics.overlay_age_seconds.get() >= 31.0);
+        assert!(!status.is_ready_at(later, threshold));
+        let lines = json_lines(&logs);
+        assert_eq!(lines.len(), 1, "{logs}");
+        assert_eq!(lines[0]["event"], events::STALE);
+        assert_eq!(lines[0]["result"], "stale");
+        assert!(lines[0]["overlay_age_seconds"].as_u64().unwrap() >= 31);
+
+        handle_event(Event::Apply(cm_with(json)), &config, &status, &metrics);
+        let recovery = crate::logging::capture::json_logs("info", || {
+            assert!(!check_stale(&config, &status, &metrics, later, true));
+        });
+        assert_eq!(metrics.stale.get(), 0);
+        assert_eq!(metrics.ready.get(), 1);
+        assert!(status.is_ready_at(later, threshold));
+        assert_eq!(json_lines(&recovery)[0]["result"], "recovered");
+    }
+
+    #[test]
+    fn events_carry_only_allowed_fields() {
+        const ALLOWED: [&str; 12] = [
+            "timestamp",
+            "level",
+            "target",
+            "message",
+            "event",
+            "component",
+            "result",
+            "reason_code",
+            "site",
+            "overlay_revision",
+            "retained_revision",
+            "overlay_age_seconds",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let config = WatcherConfig {
+            stale_after: Some(Duration::ZERO),
+            ..test_config(dir.path().join("routing-overlay.json"))
+        };
+        let status = SharedStatus::new("ns", "cm", "key");
+        let metrics = Arc::new(Metrics::new());
+        let json = valid_envelope_json(&config.expected_scope);
+
+        let logs = crate::logging::capture::json_logs("info", || {
+            handle_event(Event::Apply(cm_with(json.clone())), &config, &status, &metrics);
+            handle_event(Event::Apply(cm_with("{bad".to_owned())), &config, &status, &metrics);
+            check_stale(&config, &status, &metrics, SystemTime::now(), false);
+        });
+
+        let lines = json_lines(&logs);
+        assert_eq!(lines.len(), 3, "{logs}");
+        for line in lines {
+            assert!(line.get("event").is_some(), "{line}");
+            for key in line.as_object().unwrap().keys() {
+                assert!(ALLOWED.contains(&key.as_str()), "unexpected field {key} in {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_updates_never_reach_logs_metrics_or_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path().join("routing-overlay.json"));
+        let status = SharedStatus::new("ns", "cm", "key");
+        let metrics = Arc::new(Metrics::new());
+        handle_event(
+            Event::Apply(cm_with(valid_envelope_json(&config.expected_scope))),
+            &config,
+            &status,
+            &metrics,
+        );
+
+        let logs = crate::logging::capture::json_logs("trace", || {
+            for update in [sensitive_malformed_update(), sensitive_mistyped_update()] {
+                handle_event(Event::Apply(cm_with(update)), &config, &status, &metrics);
+            }
+        });
+
+        assert!(!logs.is_empty());
+        let exposed = [
+            logs,
+            metrics.encode(),
+            serde_json::to_string(&status.to_response()).unwrap(),
+        ];
+        for surface in &exposed {
+            for value in SENSITIVE {
+                assert!(!surface.contains(value), "{value} leaked into {surface}");
+            }
+        }
     }
 }

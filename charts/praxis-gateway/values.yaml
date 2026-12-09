@@ -573,6 +573,13 @@ overlay:
       pullPolicy: IfNotPresent
     # -- ConfigMap data key containing the overlay envelope.
     dataKey: "routing-overlay.json"
+    # -- Seconds the sidecar may stay degraded (updates rejected, source deleted, or API
+    # unreachable) while serving the last-known-good overlay before it reports the overlay
+    # stale and the pod not ready. 0 keeps the pod ready on the last-known-good overlay.
+    staleAfterSeconds: 0
+    # -- Log format for the overlay-sync sidecar. Empty uses the sidecar default (json).
+    # Set to "text" for human-readable output, "json" for newline-delimited JSON.
+    logFormat: ""
     # -- Sidecar resource requests and limits.
     resources:
       requests:

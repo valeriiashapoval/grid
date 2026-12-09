@@ -41,6 +41,8 @@ pub mod leader;
 pub mod local_records;
 /// The label providers select their site by.
 pub mod local_site;
+/// Log format and filter, read from `GRID_LOG_FORMAT` and `RUST_LOG`.
+pub mod logging;
 /// Prometheus metrics for gateway probe and phase-transition observability.
 pub mod metrics;
 /// Pure Prometheus text-format parser for inference backend metrics.

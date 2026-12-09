@@ -162,13 +162,16 @@ rbac:
 # Event, and Service access. The release namespace is always included.
 resourceNamespaces: []
 
-# -- Logging, rendered as RUST_LOG.
+# -- Logging, rendered as RUST_LOG and GRID_LOG_FORMAT.
 log:
   # -- Level for every module: error, warn, info, debug, or trace. A full RUST_LOG
   # directive still works here, as before; prefer filter for one.
   level: "info"
   # -- Full RUST_LOG directive, such as "info,operator=debug". When set, it replaces level.
   filter: ""
+  # -- Line format, rendered as GRID_LOG_FORMAT: text for compact readable lines, or json for
+  # one JSON object per line. Production examples set json; demos keep text.
+  format: "text"
 
 # -- Metrics and health server configuration.
 metrics:

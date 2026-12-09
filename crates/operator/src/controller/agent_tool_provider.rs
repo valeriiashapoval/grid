@@ -28,7 +28,6 @@ use kube::{
         events::{Event, EventType, Recorder, Reporter},
     },
 };
-use tracing::info;
 
 use crate::{
     crd::{
@@ -443,7 +442,7 @@ async fn update_status(
     api.patch_status(name, &PatchParams::apply(FIELD_MANAGER).force(), &Patch::Apply(patch))
         .await?;
 
-    info!(name, "updated AgentToolProvider status");
+    tracing::debug!(name, "updated AgentToolProvider status");
 
     // Events, metrics, and transition-level logs only fire on a real phase
     // or reason transition, never on a matchingSites/discoveredTools-only

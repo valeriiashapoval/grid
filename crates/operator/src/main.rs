@@ -91,6 +91,31 @@ use operator::{
 // Main
 // ---------------------------------------------------------------------------
 
+/// Installs the log subscriber from `GRID_LOG_FORMAT` and `RUST_LOG`.
+///
+/// A setting that does not parse stops the operator before anything else runs:
+/// logging less, or in another format, than the deployment asked for would
+/// pass unnoticed.
+#[expect(
+    clippy::exit,
+    clippy::print_stderr,
+    reason = "no subscriber is installed yet, so stderr is the only place the error can go, and \
+              startup cannot continue without one"
+)]
+fn init_logging() {
+    let config = match operator::logging::LogConfig::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("grid-operator: {error}");
+            std::process::exit(2);
+        },
+    };
+    if let Err(error) = config.init() {
+        eprintln!("grid-operator: cannot install the log subscriber: {error}");
+        std::process::exit(2);
+    }
+}
+
 /// Starts the operator and its controllers.
 #[tokio::main]
 #[expect(
@@ -100,7 +125,7 @@ use operator::{
               SWIM bootstrap, controller fan-out) reads clearer sequential than split further"
 )]
 async fn main() {
-    tracing_subscriber::fmt::init();
+    init_logging();
 
     let mut config = Cli::parse();
     #[cfg(feature = "fips")]
@@ -119,6 +144,7 @@ async fn main() {
         config.swim.site_name.get_or_insert(site_name);
     }
     config.grid.signal_transport = config.grid.startup_signal_transport();
+    operator::logging::operator_started(config.swim.site_name.as_deref());
 
     let client = match Client::try_default().await {
         Ok(c) => c,

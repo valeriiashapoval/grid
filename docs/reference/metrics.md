@@ -238,7 +238,7 @@ The sidecar that delivers the serving overlay to the gateway, described in
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `grid_overlay_sync_ready` | gauge | | 1 once the sidecar holds a valid overlay, written or restored from the shared volume. |
+| `grid_overlay_sync_ready` | gauge | | 1 once the sidecar holds a valid overlay, written or restored from the shared volume, and 0 again while that overlay is stale. |
 | `grid_overlay_sync_degraded` | gauge | | 1 while the sidecar serves its last good overlay because the API is unreachable, the ConfigMap was deleted, or its key is missing. |
 | `grid_overlay_sync_events_total` | counter | `outcome`, `reason` | Overlay events by outcome and reason. |
 | `grid_overlay_sync_file_writes_total` | counter | `outcome` | Overlay file writes by outcome. |
@@ -247,3 +247,6 @@ The sidecar that delivers the serving overlay to the gateway, described in
 | `grid_overlay_sync_last_observed_timestamp_seconds` | gauge | | Unix time of the last observed ConfigMap event. |
 | `grid_overlay_sync_last_write_timestamp_seconds` | gauge | | Unix time of the last successful overlay write. |
 | `grid_overlay_sync_payload_bytes` | gauge | | Size of the last written overlay. |
+| `grid_overlay_sync_last_update_rejected` | gauge | | 1 while the latest update was refused and the sidecar keeps serving the last-known-good revision; 0 once a valid update is written or the source matches the served revision again. |
+| `grid_overlay_sync_stale` | gauge | | 1 while the sidecar has been degraded for longer than `--stale-after-secs` (`overlay.sidecar.staleAfterSeconds`). Always 0 when the threshold is off. |
+| `grid_overlay_sync_overlay_age_seconds` | gauge | | Seconds since the served overlay was written, refreshed every 5 seconds. |

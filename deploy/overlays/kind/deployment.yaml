@@ -91,6 +91,8 @@ spec:
               value: "0.0.0.0:9090"
             - name: RUST_LOG
               value: "info"
+            - name: GRID_LOG_FORMAT
+              value: "text"
           ports:
             - name: swim-udp
               containerPort: 7946

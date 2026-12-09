@@ -4,3 +4,8 @@ swim:
 enrollment:
   enabled: true
   hub: true
+
+# One JSON object per log line, for the platform's log collector. Set
+# log.format: text, or override with --set, for readable lines.
+log:
+  format: json

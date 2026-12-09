@@ -23,13 +23,20 @@ compile_error!(
 compile_error!("one of `tls-rustls` or `fips` must be enabled");
 
 mod atomic_file;
+mod events;
+mod logging;
 mod metrics;
 mod status;
 mod types;
 mod validation;
 mod watcher;
 
-use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use axum::{Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
 use clap::Parser;
@@ -98,6 +105,12 @@ struct Cli {
     #[arg(long, env = "OVERLAY_SYNC_HEALTH_ADDR", default_value = "0.0.0.0:9091")]
     health_addr: String,
 
+    /// Seconds the sidecar may stay degraded, unable to refresh the served
+    /// overlay, before it reports the overlay stale and itself not ready.
+    /// 0 turns the threshold off.
+    #[arg(long, env = "OVERLAY_SYNC_STALE_AFTER_SECS", default_value_t = 0)]
+    stale_after_secs: u64,
+
     /// Fetch and publish one valid operator overlay, then exit.
     #[arg(long, env = "OVERLAY_SYNC_ONCE", default_value_t = false)]
     once: bool,
@@ -114,6 +127,8 @@ struct AppState {
     status: SharedStatus,
     /// Prometheus metrics.
     metrics: Arc<Metrics>,
+    /// How long a degraded overlay may be served before it counts as stale.
+    stale_after: Option<Duration>,
 }
 
 // ---------------------------------------------------------------------------
@@ -128,6 +143,8 @@ enum StartupError {
     Fips(grid_fips::FipsError),
     /// Cannot create a Kubernetes client.
     KubeClient(kube::Error),
+    /// `GRID_LOG_FORMAT` or `RUST_LOG` does not parse.
+    Logging(logging::LogConfigError),
 }
 
 impl std::fmt::Display for StartupError {
@@ -136,6 +153,7 @@ impl std::fmt::Display for StartupError {
             #[cfg(feature = "fips")]
             Self::Fips(error) => write!(f, "{error}"),
             Self::KubeClient(e) => write!(f, "cannot create Kubernetes client: {e}"),
+            Self::Logging(e) => write!(f, "{e}"),
         }
     }
 }
@@ -145,9 +163,20 @@ impl std::fmt::Display for StartupError {
 // ---------------------------------------------------------------------------
 
 #[tokio::main]
-async fn main() -> Result<(), StartupError> {
+#[expect(clippy::print_stderr, reason = "startup failure before logging is initialized")]
+async fn main() {
+    if let Err(error) = try_start().await {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+/// Initialize logging and run the sidecar, returning any startup failure.
+async fn try_start() -> Result<(), StartupError> {
     let cli = Cli::parse();
-    init_tracing();
+    logging::LogConfig::from_env()
+        .and_then(logging::LogConfig::init)
+        .map_err(StartupError::Logging)?;
     version::get().log_startup("grid-overlay-sync");
     #[cfg(feature = "fips")]
     grid_fips::verify()
@@ -201,9 +230,16 @@ async fn run_continuous(
     let app_state = AppState {
         status: status.clone(),
         metrics: Arc::clone(&metrics),
+        stale_after: watcher_config.stale_after,
     };
 
     let health_handle = tokio::spawn(serve_health(health_addr, app_state));
+    let stale_config = watcher_config.clone();
+    let stale_status = status.clone();
+    let stale_metrics = Arc::clone(&metrics);
+    let stale_handle = tokio::spawn(async move {
+        watcher::run_stale_monitor(&stale_config, &stale_status, &stale_metrics).await;
+    });
     let watch_handle = tokio::spawn(async move {
         watcher::run_watch_loop(&client, &watcher_config, &status, &metrics).await;
     });
@@ -211,6 +247,7 @@ async fn run_continuous(
     tokio::select! {
         r = health_handle => { if let Err(e) = r { tracing::error!(error = %e, "health server failed"); } }
         r = watch_handle => { if let Err(e) = r { tracing::error!(error = %e, "watch loop failed"); } }
+        r = stale_handle => { if let Err(e) = r { tracing::error!(error = %e, "stale monitor failed"); } }
         _ = tokio::signal::ctrl_c() => { tracing::info!("received shutdown signal"); }
     }
 }
@@ -218,17 +255,6 @@ async fn run_continuous(
 // ---------------------------------------------------------------------------
 // Initialization helpers
 // ---------------------------------------------------------------------------
-
-/// Initialize structured JSON tracing.
-fn init_tracing() {
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-}
 
 /// Build the watcher configuration, metrics, and status from CLI args.
 fn build_config(cli: &Cli) -> (WatcherConfig, Arc<Metrics>, SharedStatus) {
@@ -246,6 +272,7 @@ fn build_config(cli: &Cli) -> (WatcherConfig, Arc<Metrics>, SharedStatus) {
         output_path: cli.output.clone(),
         expected_scope,
         max_payload_bytes: cli.max_bytes,
+        stale_after: (cli.stale_after_secs > 0).then(|| Duration::from_secs(cli.stale_after_secs)),
     };
     let metrics = Arc::new(Metrics::new());
     let status = SharedStatus::new(&cli.namespace, &cli.config_map, &cli.data_key);
@@ -354,9 +381,13 @@ async fn livez() -> impl IntoResponse {
     (StatusCode::OK, "ok")
 }
 
-/// Readiness probe: healthy after first valid overlay is written.
+/// Readiness probe: healthy once a valid overlay is written, until it goes stale.
+///
+/// A refused update leaves the last-known-good overlay serving, so it stays
+/// ready; `/status` names the rejection. Only a cold start or a stale overlay
+/// reports not ready.
 async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
-    if state.status.is_ready() {
+    if state.status.is_ready_at(SystemTime::now(), state.stale_after) {
         (StatusCode::OK, "ready")
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "not ready")
@@ -365,7 +396,7 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
 
 /// Status endpoint: JSON with current sidecar state.
 async fn status_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let response = state.status.to_response();
+    let response = state.status.to_response_at(SystemTime::now(), state.stale_after);
     (
         StatusCode::OK,
         [(http::header::CONTENT_TYPE, "application/json")],
@@ -401,6 +432,7 @@ mod tests {
         let state = AppState {
             status: SharedStatus::new("ns", "cm", "routing-overlay.json"),
             metrics: Arc::new(Metrics::new()),
+            stale_after: None,
         };
         let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
         client

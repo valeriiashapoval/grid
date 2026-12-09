@@ -31,7 +31,7 @@ const HEX_DIGEST_LEN: usize = 64;
 // ---------------------------------------------------------------------------
 
 /// Bounded reason for rejecting an overlay update.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RejectionReason {
     /// JSON could not be parsed.
     Malformed,
@@ -49,17 +49,24 @@ pub(crate) enum RejectionReason {
     Unchanged,
 }
 
+impl RejectionReason {
+    /// The bounded code this reason is logged and counted under.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Malformed => "malformed",
+            Self::UnsupportedSchema => "unsupported_schema",
+            Self::ScopeMismatch => "scope_mismatch",
+            Self::DigestMismatch => "digest_mismatch",
+            Self::RevisionDigestMismatch => "revision_digest_mismatch",
+            Self::Oversized => "oversized",
+            Self::Unchanged => "unchanged",
+        }
+    }
+}
+
 impl fmt::Display for RejectionReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Malformed => f.write_str("malformed"),
-            Self::UnsupportedSchema => f.write_str("unsupported_schema"),
-            Self::ScopeMismatch => f.write_str("scope_mismatch"),
-            Self::DigestMismatch => f.write_str("digest_mismatch"),
-            Self::RevisionDigestMismatch => f.write_str("revision_digest_mismatch"),
-            Self::Oversized => f.write_str("oversized"),
-            Self::Unchanged => f.write_str("unchanged"),
-        }
+        f.write_str(self.as_str())
     }
 }
 

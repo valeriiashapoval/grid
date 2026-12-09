@@ -1,0 +1,23 @@
+[package]
+name = "grid-logging"
+description = "Shared structured log configuration for Grid binaries"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+## Expose the `capture` test helper to downstream crates' test suites.
+test-capture = []
+
+[dependencies]
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

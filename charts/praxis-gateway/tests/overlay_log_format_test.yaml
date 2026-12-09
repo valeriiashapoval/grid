@@ -1,0 +1,28 @@
+suite: overlay sidecar log format
+templates:
+  - templates/deployment.yaml
+tests:
+  - it: omits the env block by default so the sidecar uses its built-in json log format
+    set:
+      grid: {networkName: grid, siteName: a}
+      overlay: {configMapName: ov, sidecar: {enabled: true}}
+    asserts:
+      - isNull:
+          path: spec.template.spec.containers[?(@.name == "overlay-sync")].env
+
+  - it: sets GRID_LOG_FORMAT when logFormat is text
+    set:
+      grid: {networkName: grid, siteName: a}
+      overlay: {configMapName: ov, sidecar: {enabled: true, logFormat: text}}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "overlay-sync")].env
+          content:
+            name: GRID_LOG_FORMAT
+            value: text
+
+  - it: rejects an unknown log format
+    set:
+      overlay: {configMapName: ov, sidecar: {enabled: true, logFormat: pretty}}
+    asserts:
+      - failedTemplate: {}

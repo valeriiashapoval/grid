@@ -104,6 +104,8 @@ spec:
               value: "/etc/grid/metrics-tls/tls.key"
             - name: RUST_LOG
               value: "info"
+            - name: GRID_LOG_FORMAT
+              value: "text"
           volumeMounts:
             - name: metrics-tls
               mountPath: "/etc/grid/metrics-tls"

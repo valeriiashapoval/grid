@@ -40,6 +40,7 @@ fips = [
 
 [dependencies]
 grid-fips = { workspace = true, features = ["runtime"], optional = true }
+grid-logging = { workspace = true }
 version.workspace = true
 axum = { workspace = true }
 bytes = { workspace = true }
@@ -89,6 +90,7 @@ uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+grid-logging = { workspace = true, features = ["test-capture"] }
 tempfile = { workspace = true }
 # Server-side rmcp features, only for the mcp_probe integration tests, which
 # spin up a real Streamable HTTP MCP server to probe against.

@@ -1027,8 +1027,22 @@ async fn update_status(
 
     Box::pin(api.patch_status(name, &PatchParams::apply(FIELD_MANAGER).force(), &Patch::Apply(patch))).await?;
 
-    info!(name, "updated InferenceProvider status");
+    log_status_update(
+        name,
+        provider.status.as_ref().map(|current| &current.phase),
+        &status.phase,
+    );
     Ok(())
+}
+
+/// Log a status patch: a phase change is a state transition worth INFO, and
+/// any other patch is routine reconcile detail at DEBUG.
+fn log_status_update(name: &str, previous: Option<&ProviderPhase>, current: &ProviderPhase) {
+    if previous == Some(current) {
+        tracing::debug!(name, "updated InferenceProvider status");
+    } else {
+        info!(name, previous_phase = ?previous, phase = ?current, "InferenceProvider phase transition");
+    }
 }
 
 // ---------------------------------------------------------------------------

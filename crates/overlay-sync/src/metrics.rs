@@ -31,6 +31,12 @@ pub(crate) struct Metrics {
     pub(crate) last_write_timestamp: Gauge,
     /// Size of the last written payload in bytes.
     pub(crate) payload_bytes: Gauge,
+    /// Whether the latest update was refused and the served revision kept (1) or not (0).
+    pub(crate) last_update_rejected: IntGauge,
+    /// Whether the served overlay is past its stale threshold (1) or not (0).
+    pub(crate) stale: IntGauge,
+    /// Seconds since the served overlay was written.
+    pub(crate) overlay_age_seconds: Gauge,
     /// Internal Prometheus registry.
     registry: Registry,
 }
@@ -47,6 +53,7 @@ impl Metrics {
         let (validation_failures_total, watch_reconnects_total) = register_diag_counters(&registry);
         let (ready, degraded) = register_state_gauges(&registry);
         let (last_observed_timestamp, last_write_timestamp, payload_bytes) = register_value_gauges(&registry);
+        let (last_update_rejected, stale, overlay_age_seconds) = register_last_known_good_gauges(&registry);
 
         Self {
             events_total,
@@ -58,6 +65,9 @@ impl Metrics {
             last_observed_timestamp,
             last_write_timestamp,
             payload_bytes,
+            last_update_rejected,
+            stale,
+            overlay_age_seconds,
             registry,
         }
     }
@@ -187,6 +197,40 @@ fn register_value_gauges(registry: &Registry) -> (Gauge, Gauge, Gauge) {
     (last_observed_timestamp, last_write_timestamp, payload_bytes)
 }
 
+/// Register the last-known-good gauges: a refused update, staleness, and the served overlay's age.
+#[expect(
+    clippy::expect_used,
+    reason = "metric registration is infallible for fresh registries"
+)]
+fn register_last_known_good_gauges(registry: &Registry) -> (IntGauge, IntGauge, Gauge) {
+    let last_update_rejected = IntGauge::new(
+        "grid_overlay_sync_last_update_rejected",
+        "Whether the latest overlay update was rejected and the served revision retained",
+    )
+    .expect("metric creation");
+    registry
+        .register(Box::new(last_update_rejected.clone()))
+        .expect("metric registration");
+
+    let stale = IntGauge::new(
+        "grid_overlay_sync_stale",
+        "Whether the served overlay has been degraded past its stale threshold",
+    )
+    .expect("metric creation");
+    registry.register(Box::new(stale.clone())).expect("metric registration");
+
+    let overlay_age_seconds = Gauge::new(
+        "grid_overlay_sync_overlay_age_seconds",
+        "Seconds since the served overlay was written",
+    )
+    .expect("metric creation");
+    registry
+        .register(Box::new(overlay_age_seconds.clone()))
+        .expect("metric registration");
+
+    (last_update_rejected, stale, overlay_age_seconds)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -206,5 +250,8 @@ mod tests {
         let output = m.encode();
         assert!(output.contains("grid_overlay_sync_events_total"));
         assert!(output.contains("grid_overlay_sync_ready"));
+        assert!(output.contains("grid_overlay_sync_last_update_rejected"));
+        assert!(output.contains("grid_overlay_sync_stale"));
+        assert!(output.contains("grid_overlay_sync_overlay_age_seconds"));
     }
 }

@@ -498,6 +498,91 @@ so raise `signals.maxHandshakesPerSource` to at least the number of peers.
 Kubernetes `Secret`.  The env var exists for local
 development and testing only.
 
+### Logs
+
+The operator writes its logs to stdout and leaves collection and retention to
+the platform. Two variables shape them:
+
+| Variable | Purpose |
+|---|---|
+| `RUST_LOG` | Filter directives, such as `info` or `info,operator=debug`. Unset or empty means `info`. The chart renders it from `log.level`, or from `log.filter` when that is set |
+| `GRID_LOG_FORMAT` | `text`, the default, for one compact readable line per event, or `json` for one JSON object per line. The chart renders it from `log.format` |
+
+Both are read strictly. A directive that does not parse, or a format other than
+`text` or `json`, stops the operator at startup with the reason on stderr, rather
+than dropping the directive and logging something other than what was asked.
+Earlier operators skipped a directive they could not parse.
+
+A JSON line holds `timestamp`, `level`, `target`, `message`, and the event's own
+fields, flattened. The fields of the spans around an event are never written.
+Once the operator has read its configuration it logs one `operator_started`
+event, with `component` and, when one is configured, `site`:
+
+```json
+{"timestamp":"2026-11-30T09:00:00.000000Z","level":"INFO","message":"operator started","event":"operator_started","component":"operator","site":"east-a","target":"operator::logging"}
+```
+
+The production values under `examples/helm` set `log.format: json`; the chart
+default and the demos keep `text`. Either can be overridden with
+`--set log.format=text` or `--set log.format=json`.
+
+The long-running overlay-sync sidecar reads the same two variables, with
+`json` as its default format. Set `overlay.sidecar.logFormat: text` in the
+praxis-gateway chart to switch it to human-readable output. The one-shot init
+container (`overlay-sync-init`) inherits only `RUST_LOG` from the gateway and
+always uses its built-in json default. The praxis-gateway chart passes
+the gateway's `RUST_LOG` to both containers, so a directive that does not
+parse stops the sidecar too.
+
+The `text` format writes one compact line per event (tracing's `compact`
+style) rather than the multi-line `full` format used in earlier releases.
+
+#### Routing-state events
+
+Routing-state transitions are logged as events with a stable `event` name and
+only these fields: `event`, `component`, `result`, `reason_code`, `site`,
+`overlay_revision`, `retained_revision`, and `overlay_age_seconds`. Rejected
+overlays, validation detail, Kubernetes objects, endpoints, credentials, and
+error text are never written to them.
+
+| Event | Component | Level | When |
+|---|---|---|---|
+| `operator_started` | `operator` | INFO | The operator has read its configuration |
+| `overlay_rendered` | `operator` | DEBUG with `result: rendered`, or WARN with `result: rejected` and `reason_code: render_failed` | An overlay envelope was built for a gateway on reconcile, or could not be |
+| `overlay_distributed` | `operator` | INFO with `result: applied`, DEBUG with `result: unchanged` | The overlay ConfigMap was written with a new revision, or already held it |
+| `overlay_reload_accepted` | `overlay_sync` | INFO | A valid overlay became the serving revision (`result: written`), or a valid last-known-good file was restored at restart (`result: restored`) |
+| `overlay_reload_rejected` | `overlay_sync` | WARN with `result: rejected` | An update was refused; `retained_revision` names the revision still served |
+| `overlay_stale` | `overlay_sync` | WARN with `result: stale`, INFO with `result: recovered` | The served overlay crossed the stale threshold, or became current again |
+
+`reason_code` on `overlay_reload_rejected` is one of `malformed`,
+`unsupported_schema`, `scope_mismatch`, `digest_mismatch`,
+`revision_digest_mismatch`, `oversized`, `missing_key`, or `write_failed`.
+
+Routine reconcile detail, such as a status patch that changes no phase or a
+render that publishes nothing new, is logged at DEBUG. Grid does not log
+per request.
+
+#### Last-known-good contract
+
+The sidecar reports a refused update the same way everywhere: an
+`overlay_reload_rejected` event, `grid_overlay_sync_last_update_rejected` at 1,
+`grid_overlay_sync_degraded` at 1, and `/status` reading
+`state: ready_degraded` with `last_rejection_reason` set. The served file and
+revision do not change, and `/readyz` stays ready, because the
+last-known-good overlay is still valid to route on. A valid update clears the
+rejection and advances the serving revision.
+
+With `overlay.sidecar.staleAfterSeconds` set, a sidecar that stays degraded
+for that long, whether from rejected updates, a deleted ConfigMap, or an
+unreachable API, logs `overlay_stale`, sets `grid_overlay_sync_stale` to 1,
+reports `stale: true` in `/status`, and answers `/readyz` with 503 until a
+valid source is seen again. The threshold is off by default, so a pod keeps
+serving its last-known-good overlay however long the source is unavailable.
+
+A sidecar with no valid overlay, at cold start or after a refused first
+update, stays not ready and publishes nothing, and the init container keeps
+Praxis from starting.
+
 ### Replicas and leader election
 
 Every replica is ready and they contend for one `Lease` named for the release,

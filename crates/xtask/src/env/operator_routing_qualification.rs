@@ -60,6 +60,34 @@ const PREFIX_AFFINITY_BLOCK_BYTES: usize = 256;
 /// The filter needs four complete prefix keys before a confirmed prompt can be sticky.
 #[cfg(test)]
 const PREFIX_AFFINITY_MINIMUM_BYTES: usize = 4 * PREFIX_AFFINITY_BLOCK_BYTES;
+
+/// Maximum bytes of log output retained per component after a qualification failure.
+///
+/// Only the last [`LOG_TAIL_BYTES`] of each log stream are kept, so the lines
+/// nearest the failure — which appear last — are always present in evidence.
+const LOG_TAIL_BYTES: usize = 1024 * 1024;
+
+/// Shortest value counted as a bearer token or credential field value.
+///
+/// Matches the artifact scan in the triggered integration workflow, so a file
+/// that the workflow would drop before upload also fails a local run.
+const CREDENTIAL_VALUE_MIN_LEN: usize = 16;
+
+/// Field names whose long values the evidence scan treats as credentials.
+const CREDENTIAL_FIELDS: [&str; 5] = [
+    "client_secret",
+    "private_key",
+    "access_token",
+    "api_key",
+    "swim_encrypt_key",
+];
+
+/// The base64 encoding of `-----B`, the start of any PEM header.
+///
+/// `kubectl get secret -o json` base64-encodes all data values, so a PEM block
+/// appears as one long base64 string beginning with this prefix.
+const BASE64_PEM_PREFIX: &str = "LS0tLS1C";
+
 /// Repeated prompt fragment used by the live prefix-affinity warm-up and follow-up.
 const PREFIX_AFFINITY_PROMPT_FRAGMENT: &str = "stable-prefix-affinity-prompt-";
 /// Give the canonical prompt room for several complete keys, not just one partial prefix.
@@ -2015,10 +2043,11 @@ fn capture_diagnostics(ctx: &RunContext, evidence: &mut Evidence) {
         let rendered = kubectl(ctx, &args, Duration::from_secs(20)).map_or_else(
             |error| format!("diagnostic command failed: {error}\n"),
             |output| {
+                let stdout = String::from_utf8_lossy(&output.stdout);
                 format!(
                     "status: {}\n{}{}",
                     output.status,
-                    String::from_utf8_lossy(&output.stdout),
+                    tail_bytes(&stdout, LOG_TAIL_BYTES),
                     stderr(&output)
                 )
             },
@@ -3582,6 +3611,262 @@ fn write_command_output(directory: &Path, name: &str, output: &Output) -> Result
     fs::write(directory.join(name), contents).map_err(|error| format!("save {name}: {error}"))
 }
 
+/// Credential material the evidence scan recognizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CredentialKind {
+    /// A PEM private key block.
+    PrivateKey,
+    /// A PEM certificate block.
+    Certificate,
+    /// A bearer token after the `Bearer` scheme.
+    BearerToken,
+    /// A JSON Web Token (`eyJ…eyJ…` three-part structure).
+    Jwt,
+    /// A long value of a field named in [`CREDENTIAL_FIELDS`].
+    CredentialField,
+}
+
+impl CredentialKind {
+    /// Stable label written to evidence in place of the matched content.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::PrivateKey => "private_key",
+            Self::Certificate => "certificate",
+            Self::BearerToken => "bearer_token",
+            Self::Jwt => "jwt",
+            Self::CredentialField => "credential_field",
+        }
+    }
+}
+
+/// Keep at most the last `limit` bytes of `text`, trimmed to a newline boundary.
+///
+/// When `text` fits within `limit`, it is returned unchanged. When it must be
+/// trimmed, the cut advances to the first newline so the result starts at a
+/// complete line. If the tail contains no newline the full tail is kept so no
+/// log lines are lost.
+fn tail_bytes(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut start = text.len() - limit;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = text.get(start..).unwrap_or(text);
+    tail.find('\n').map_or(tail, |nl| tail.get(nl + 1..).unwrap_or(tail))
+}
+
+/// Whether `text` contains a base64-encoded PEM block, and which kind.
+///
+/// `kubectl get secret -o json` base64-encodes all data values, so a PEM
+/// block appears as a long base64 string starting with [`BASE64_PEM_PREFIX`]
+/// (`LS0tLS1C`, the encoding of `-----B`).  At least 24 additional base64
+/// alphabet characters must follow to avoid false positives.  The suffix is
+/// decoded to read the PEM label and distinguish private keys from certificates.
+fn has_base64_pem(text: &str) -> Option<CredentialKind> {
+    const MIN_SUFFIX: usize = 24;
+    const LABEL_DECODE_CHARS: usize = 48;
+    let is_b64 = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
+    text.match_indices(BASE64_PEM_PREFIX).find_map(|(start, _)| {
+        let after = text.as_bytes().get(start + BASE64_PEM_PREFIX.len()..)?;
+        let run = after.iter().take_while(|&&b| is_b64(b)).count();
+        if run < MIN_SUFFIX {
+            return None;
+        }
+        let take = run.min(LABEL_DECODE_CHARS);
+        let suffix = after.get(..take).unwrap_or(after);
+        let full = format!("{BASE64_PEM_PREFIX}{}", String::from_utf8_lossy(suffix));
+        let label = b64_decode_to_string(full.as_bytes());
+        if label.contains("PRIVATE KEY") {
+            Some(CredentialKind::PrivateKey)
+        } else if label.contains("CERTIFICATE") {
+            Some(CredentialKind::Certificate)
+        } else {
+            None
+        }
+    })
+}
+
+/// Decode base64 `src` into a lossy UTF-8 string, stopping at the first unknown character.
+fn b64_decode_to_string(src: &[u8]) -> String {
+    /// Map a single base64 character to its 6-bit value, returning `None` for padding or unknown.
+    fn b64_val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some(u32::from(b - b'A')),
+            b'a'..=b'z' => Some(u32::from(b - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(b - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(src.len() * 3 / 4 + 1);
+    let mut acc = 0_u32;
+    let mut bits = 0_u32;
+    for &byte in src {
+        let Some(val) = b64_val(byte) else { break };
+        acc = (acc << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            #[expect(clippy::cast_possible_truncation, reason = "value masked to low 8 bits before cast")]
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether `text` contains a JWT (`eyJ<header>.eyJ<payload>.<sig>`).
+///
+/// Both the header and payload segments start with `eyJ` (base64url of `{"`).
+/// At least 16 characters are required for the header segment to avoid matching
+/// short base64 fragments that happen to start with `eyJ`.
+fn has_jwt(text: &str) -> Option<CredentialKind> {
+    const MIN_HEADER: usize = 16;
+    let is_b64url = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    text.match_indices("eyJ").find_map(|(start, _)| {
+        let after = text.as_bytes().get(start + 3..)?;
+        let header_len = after.iter().take_while(|&&b| is_b64url(b)).count();
+        if header_len < MIN_HEADER {
+            return None;
+        }
+        let rest = text.as_bytes().get(start + 3 + header_len..)?;
+        if rest.first() != Some(&b'.') {
+            return None;
+        }
+        let payload_start = text.as_bytes().get(start + 3 + header_len + 1..)?;
+        payload_start.starts_with(b"eyJ").then_some(CredentialKind::Jwt)
+    })
+}
+
+/// Classify the first credential material in `text`, if any.
+///
+/// The scan never returns the matched bytes, only their [`CredentialKind`].
+fn credential_kind(text: &str) -> Option<CredentialKind> {
+    pem_kind(text)
+        .or_else(|| has_base64_pem(text))
+        .or_else(|| has_jwt(text))
+        .or_else(|| has_bearer_token(text).then_some(CredentialKind::BearerToken))
+        .or_else(|| has_credential_field(text).then_some(CredentialKind::CredentialField))
+}
+
+/// Classify a PEM private key or certificate block in `text`.
+fn pem_kind(text: &str) -> Option<CredentialKind> {
+    text.match_indices("-----BEGIN ").find_map(|(start, marker)| {
+        let (label, _) = text.get(start + marker.len()..)?.split_once("-----")?;
+        if label.ends_with("PRIVATE KEY") {
+            Some(CredentialKind::PrivateKey)
+        } else if label.ends_with("CERTIFICATE") {
+            Some(CredentialKind::Certificate)
+        } else {
+            None
+        }
+    })
+}
+
+/// The bytes of `bytes` from `at`, empty past the end.
+fn bytes_from(bytes: &[u8], at: usize) -> &[u8] {
+    bytes.get(at..).unwrap_or_default()
+}
+
+/// Count the leading ASCII whitespace bytes of `bytes`.
+fn leading_whitespace(bytes: &[u8]) -> usize {
+    bytes.iter().take_while(|byte| byte.is_ascii_whitespace()).count()
+}
+
+/// Whether a byte can be part of a bearer token.
+const fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+}
+
+/// Whether `text` holds `Bearer` followed by a token of credential length.
+fn has_bearer_token(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.match_indices("bearer").any(|(start, scheme)| {
+        let after = bytes_from(lower.as_bytes(), start + scheme.len());
+        let spaces = leading_whitespace(after);
+        let token = bytes_from(after, spaces)
+            .iter()
+            .take_while(|byte| is_token_byte(**byte))
+            .count();
+        spaces > 0 && token >= CREDENTIAL_VALUE_MIN_LEN
+    })
+}
+
+/// Length of the value assigned right after a field name, or zero.
+///
+/// Accepts `name: value`, `name=value`, and quoted JSON forms.
+fn assigned_value_len(after_name: &[u8]) -> usize {
+    let rest = after_name.strip_prefix(b"\"").unwrap_or(after_name);
+    let rest = bytes_from(rest, leading_whitespace(rest));
+    let Some(rest) = rest.strip_prefix(b":").or_else(|| rest.strip_prefix(b"=")) else {
+        return 0;
+    };
+    let rest = bytes_from(rest, leading_whitespace(rest));
+    let rest = rest.strip_prefix(b"\"").unwrap_or(rest);
+    rest.iter()
+        .take_while(|byte| !byte.is_ascii_whitespace() && !matches!(byte, b'"' | b'}' | b',' | b'\''))
+        .count()
+}
+
+/// Whether `text` assigns a credential-length value to a [`CREDENTIAL_FIELDS`] name.
+///
+/// Field names match case-insensitively, with `_` or `-` as the separator.
+fn has_credential_field(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase().replace('-', "_");
+    CREDENTIAL_FIELDS.iter().any(|field| {
+        lower.match_indices(field).any(|(start, name)| {
+            assigned_value_len(bytes_from(lower.as_bytes(), start + name.len())) >= CREDENTIAL_VALUE_MIN_LEN
+        })
+    })
+}
+
+/// List every evidence file that holds credential material.
+///
+/// Returns `relative path: kind` entries in path order. Matched content is
+/// never returned, so the list itself is safe to record in evidence.
+fn credential_findings(directory: &Path) -> Result<Vec<String>, String> {
+    let mut pending = vec![directory.to_path_buf()];
+    let mut findings = Vec::new();
+    while let Some(current) = pending.pop() {
+        let entries = fs::read_dir(&current).map_err(|error| format!("scan {}: {error}", current.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("scan {}: {error}", current.display()))?;
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                pending.push(path);
+                continue;
+            }
+            let contents = fs::read(&path).map_err(|error| format!("scan {}: {error}", path.display()))?;
+            if let Some(kind) = credential_kind(&String::from_utf8_lossy(&contents)) {
+                let relative = path.strip_prefix(directory).unwrap_or(&path);
+                findings.push(format!("{}: {}", relative.display(), kind.label()));
+            }
+        }
+    }
+    findings.sort();
+    Ok(findings)
+}
+
+/// Fail the run when its evidence holds credential material.
+///
+/// Records the outcome as the `credential_scan` observation and returns
+/// whether the scan found or could not rule out credential material.
+fn scan_evidence_for_credentials(evidence: &mut Evidence, directory: &Path) -> bool {
+    let (failed, observation) = match credential_findings(directory) {
+        Ok(findings) if findings.is_empty() => (false, serde_json::json!("PASS: no credential material in evidence")),
+        Ok(findings) => (true, serde_json::json!(findings)),
+        Err(error) => (true, serde_json::json!(format!("FAIL: {error}"))),
+    };
+    if failed {
+        evidence.result = Outcome::Fail;
+    }
+    evidence.observations.insert("credential_scan".to_owned(), observation);
+    failed
+}
+
 /// Serialize the current evidence snapshot to the run directory.
 fn write_evidence(evidence: &Evidence, directory: &Path) -> Result<(), String> {
     let json = serde_json::to_vec_pretty(evidence).map_err(|error| error.to_string())?;
@@ -3811,9 +4096,18 @@ fn run_with_mode(options: &Options, site_route_balancing: bool) -> Result<(), Bo
     write_evidence(&evidence, &evidence_dir)?;
     let summary = serde_json::to_string_pretty(&evidence)?;
     fs::write(evidence_dir.join("summary.json"), summary)?;
+    let credentials_found = scan_evidence_for_credentials(&mut evidence, &evidence_dir);
+    write_evidence(&evidence, &evidence_dir)?;
+    let scanned_summary = serde_json::to_string_pretty(&evidence)?;
+    fs::write(evidence_dir.join("summary.json"), scanned_summary)?;
     eprintln!("operator-routing qualification evidence: {}", evidence_dir.display());
     match run_result {
         Ok(()) if evidence.result == Outcome::Pass => Ok(()),
+        Ok(()) if credentials_found => Err(format!(
+            "qualification evidence holds credential material; see credential_scan in {}",
+            evidence_dir.display()
+        )
+        .into()),
         Ok(()) => Err(format!("qualification completed but cleanup failed: {}", evidence.cleanup).into()),
         Err(error) => Err(format!(
             "operator-routing qualification failed: {error}; evidence: {}",
@@ -3956,14 +4250,14 @@ mod tests {
     use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
     use super::{
-        CLIENT_IMAGE, CLIENT_IMAGE_DIGEST, CLIENT_IMAGE_REF, GatewayPodIdentity, GatewayPodSnapshot, Outcome,
-        PREFIX_AFFINITY_MINIMUM_BYTES, PROVIDER_C, Probe, ProviderReceipts, STACK_APPLICATION_ORDER,
-        assert_distribution, bounded_command, cluster_name, correlated_failure_and_demotion, create_evidence_dir,
-        ensure_gateway_pods_retained, expected_main_model_with_new_admissions, failed_run_cleanup_status,
-        has_repo_digest, is_provider_demotion_log, is_provider_failure_log, next_manual_request_id, parse_phase_log,
-        prefix_affinity_prompt, require_dial, sample_request_id, source_fingerprint_from_parts, split_image,
-        state_id_has_site_tag, strip_ansi_codes, validate_attribution, validate_receipt_identity,
-        write_preflight_failure,
+        BASE64_PEM_PREFIX, CLIENT_IMAGE, CLIENT_IMAGE_DIGEST, CLIENT_IMAGE_REF, CredentialKind, GatewayPodIdentity,
+        GatewayPodSnapshot, Outcome, PREFIX_AFFINITY_MINIMUM_BYTES, PROVIDER_C, Probe, ProviderReceipts,
+        STACK_APPLICATION_ORDER, assert_distribution, bounded_command, cluster_name, correlated_failure_and_demotion,
+        create_evidence_dir, credential_findings, credential_kind, ensure_gateway_pods_retained,
+        expected_main_model_with_new_admissions, failed_run_cleanup_status, has_repo_digest, is_provider_demotion_log,
+        is_provider_failure_log, next_manual_request_id, parse_phase_log, prefix_affinity_prompt, require_dial,
+        sample_request_id, source_fingerprint_from_parts, split_image, state_id_has_site_tag, strip_ansi_codes,
+        tail_bytes, validate_attribution, validate_receipt_identity, write_preflight_failure,
     };
 
     #[test]
@@ -4572,6 +4866,179 @@ mod tests {
         assert!(
             !report.contains("sentinel-image"),
             "preflight evidence does not persist credentials"
+        );
+        Ok(())
+    }
+    #[test]
+    fn credential_scan_classifies_pem_blocks() {
+        let key = format!("{}PRIVATE KEY-----\nMIIE\n", "-----BEGIN RSA ");
+        let certificate = format!("data: {}CERTIFICATE-----\nMIIC\n", "-----BEGIN ");
+        assert_eq!(
+            credential_kind(&key),
+            Some(CredentialKind::PrivateKey),
+            "a PEM private key is credential material"
+        );
+        assert_eq!(
+            credential_kind(&certificate),
+            Some(CredentialKind::Certificate),
+            "a complete certificate is credential material"
+        );
+        assert_eq!(
+            credential_kind("-----BEGIN PUBLIC NOTE-----"),
+            None,
+            "other PEM-style labels are not credentials"
+        );
+    }
+
+    #[test]
+    fn credential_scan_finds_bearer_tokens_and_credential_fields() {
+        assert_eq!(
+            credential_kind("Authorization: Bearer sk-fixture-0123456789abcdef"),
+            Some(CredentialKind::BearerToken),
+            "an Authorization header token is credential material"
+        );
+        assert_eq!(
+            credential_kind(r#"{"api_key": "sk-fixture-0123456789abcdef"}"#),
+            Some(CredentialKind::CredentialField),
+            "a JSON api_key value is credential material"
+        );
+        assert_eq!(
+            credential_kind("CLIENT-SECRET=0123456789abcdef0123"),
+            Some(CredentialKind::CredentialField),
+            "field names match in any case and with either separator"
+        );
+    }
+
+    #[test]
+    fn credential_scan_ignores_bounded_evidence() {
+        for text in [
+            "strategy: bearer_token",
+            "Authorization: Bearer short",
+            r#"{"access_token": "<redacted>"}"#,
+            "created run-local grid identity Secret; certificate and key material discarded",
+            r#"{"event":"overlay_reload_rejected","reason_code":"invalid_json","retained_revision":"3"}"#,
+            "data: LS0tLS1C",
+            "LS0tLS1Cshort",
+        ] {
+            assert_eq!(credential_kind(text), None, "{text:?} is not credential material");
+        }
+    }
+
+    #[test]
+    fn credential_scan_finds_base64_pem_jwt_and_swim_key() {
+        let b64_key = format!("{BASE64_PEM_PREFIX}RUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQo=");
+        assert_eq!(
+            credential_kind(&format!("{{\"tls.key\": \"{b64_key}\"}}")),
+            Some(CredentialKind::PrivateKey),
+            "base64-encoded PEM private key in a JSON secret value is credential material"
+        );
+        let b64_cert = format!("{BASE64_PEM_PREFIX}RUdJTiBDRVJUSUZJQ0FURS0tLS0t");
+        assert_eq!(
+            credential_kind(&format!("{{\"tls.crt\": \"{b64_cert}\"}}")),
+            Some(CredentialKind::Certificate),
+            "base64-encoded PEM certificate in a JSON secret value is flagged as certificate, not private key"
+        );
+
+        let jwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeXN0ZW06c2VydmljZWFjY291bnQifQ.signature";
+        assert_eq!(
+            credential_kind(jwt),
+            Some(CredentialKind::Jwt),
+            "a ServiceAccount JWT is credential material"
+        );
+
+        let swim = "swim_encrypt_key=aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+        assert_eq!(
+            credential_kind(swim),
+            Some(CredentialKind::CredentialField),
+            "a GRID_SWIM_ENCRYPT_KEY value is credential material"
+        );
+    }
+
+    #[test]
+    fn credential_scan_finds_base64_pem_in_secret_json_dump() -> Result<(), Box<dyn Error>> {
+        let b64_key = format!("{BASE64_PEM_PREFIX}RUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQo=");
+        let secret_json = format!(r#"{{"apiVersion":"v1","kind":"Secret","data":{{"tls.key":"{b64_key}"}}}}"#);
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("secret.json"), &secret_json)?;
+        let findings = credential_findings(directory.path())?;
+        assert_eq!(
+            findings,
+            vec!["secret.json: private_key".to_owned()],
+            "base64-encoded PEM private key in a Secret JSON dump is flagged"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tail_bytes_keeps_last_lines() {
+        let text = "line1\nline2\nline3\nline4\n";
+        let result = tail_bytes(text, 12);
+        assert_eq!(
+            result, "line4\n",
+            "tail_bytes trims to newline boundary and keeps subsequent lines"
+        );
+
+        assert_eq!(tail_bytes(text, 1000), text, "tail_bytes is a no-op when text fits");
+        assert_eq!(tail_bytes("", 100), "", "tail_bytes handles empty input");
+
+        let no_newline = "abcdefghij";
+        assert_eq!(
+            tail_bytes(no_newline, 5),
+            "fghij",
+            "tail_bytes keeps the full tail when it contains no newline"
+        );
+
+        let multibyte = "αβγδεζηθ";
+        let full_len = multibyte.len();
+        let limit = full_len - 1;
+        let multibyte_tail = tail_bytes(multibyte, limit);
+        assert!(
+            multibyte_tail.len() <= limit,
+            "tail_bytes respects the limit even when the cut lands inside a multibyte sequence"
+        );
+    }
+
+    #[test]
+    fn credential_findings_name_files_without_content() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let nested = directory.path().join("forge");
+        fs::create_dir(&nested)?;
+        fs::write(directory.path().join("evidence.json"), r#"{"result":"PASS"}"#)?;
+        fs::write(
+            directory.path().join("operator-logs.txt"),
+            "header Authorization: Bearer sk-fixture-0123456789abcdef",
+        )?;
+        fs::write(nested.join("secret.yaml"), format!("{}PRIVATE KEY-----", "-----BEGIN "))?;
+
+        let findings = credential_findings(directory.path())?;
+        assert_eq!(
+            findings,
+            vec![
+                format!(
+                    "{}: private_key",
+                    std::path::Path::new("forge").join("secret.yaml").display()
+                ),
+                "operator-logs.txt: bearer_token".to_owned(),
+            ],
+            "findings name each file and kind in path order"
+        );
+        assert!(
+            findings.iter().all(|finding| !finding.contains("sk-fixture")),
+            "findings never quote the matched content"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn credential_findings_pass_clean_evidence() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        fs::write(
+            directory.path().join("summary.json"),
+            r#"{"result":"PASS","cleanup":"NOT_RUN"}"#,
+        )?;
+        assert!(
+            credential_findings(directory.path())?.is_empty(),
+            "clean evidence has no findings"
         );
         Ok(())
     }

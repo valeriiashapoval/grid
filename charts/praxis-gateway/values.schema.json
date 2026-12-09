@@ -1613,6 +1613,16 @@
               "type": "string",
               "description": "ConfigMap data key containing the overlay envelope."
             },
+            "staleAfterSeconds": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Seconds the sidecar may stay degraded while serving the last-known-good overlay before it reports the overlay stale and the pod not ready. 0 turns this off."
+            },
+            "logFormat": {
+              "type": "string",
+              "enum": ["", "text", "json"],
+              "description": "Log format for the overlay-sync sidecar. Empty uses the sidecar default (json). text writes one compact readable line per event; json writes one JSON object per line."
+            },
             "resources": {
               "type": "object",
               "description": "Sidecar resource requests and limits."

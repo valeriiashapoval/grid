@@ -85,7 +85,10 @@ Distribution assertions use an explicit binomial confidence bound and have
 focused unit tests for expected draws and deliberately skewed counts. They do
 not require an exact split. Sample counts, expected probabilities, accepted
 tolerances, candidate revision, and raw observations are written to the run's
-`evidence.json` and bounded sample files.
+`evidence.json` and bounded sample files. The runner scans the evidence
+directory for credential material before it exits and fails the run on a
+match; the `credential_scan` observation names each file and kind, never the
+matched content.
 
 ## Run and retain the environment
 

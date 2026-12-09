@@ -18,6 +18,7 @@ fips = ["kube/openssl-tls", "dep:grid-fips"]
 
 [dependencies]
 grid-fips = { workspace = true, features = ["runtime"], optional = true }
+grid-logging = { workspace = true }
 version.workspace = true
 axum = { workspace = true }
 clap = { workspace = true, features = ["env"] }
@@ -35,10 +36,10 @@ sha2 = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+grid-logging = { workspace = true, features = ["test-capture"] }
 tempfile = "3.0.0"
 
 [lints]

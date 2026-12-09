@@ -261,6 +261,7 @@ namespace names in `metricsListener.fromNamespaces`, and on OpenShift defaults t
 | `resourceNamespaces` | list | `[]` | Additional namespaces for resource access. The release namespace is always included. |
 | `log.level` | string | `info` | Level for every module: off, error, warn, info, debug, or trace, in any case. A full RUST_LOG directive still works here, as before. |
 | `log.filter` | string | `""` | Full RUST_LOG directive, such as `info,operator=debug`. When set, it replaces `log.level`. |
+| `log.format` | string | `text` | Line format, rendered as `GRID_LOG_FORMAT`: `text` for compact readable lines, or `json` for one JSON object per line. Production examples set `json`; demos keep `text`. |
 | `metrics.bindAddress` | string | `0.0.0.0:9090` | Metrics server bind address. |
 | `metrics.service.enabled` | bool | `true` | Create a metrics ClusterIP Service. |
 | `metrics.service.port` | int | `9090` | Metrics Service port. |

@@ -1457,6 +1457,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "grid-logging"
+version = "0.3.2"
+dependencies = [
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "grid-openssl-fips"
 version = "0.3.2"
 dependencies = [
@@ -1471,6 +1481,7 @@ dependencies = [
  "clap",
  "futures",
  "grid-fips",
+ "grid-logging",
  "http",
  "hyper",
  "hyper-util",
@@ -1485,7 +1496,6 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "version",
 ]
@@ -2765,6 +2775,7 @@ dependencies = [
  "futures",
  "grid-client",
  "grid-fips",
+ "grid-logging",
  "grid-signals",
  "http",
  "http-body-util",

@@ -38,3 +38,35 @@ tests:
       log.level: verbose
     asserts:
       - failedTemplate: {}
+
+  - it: renders text as the default GRID_LOG_FORMAT
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GRID_LOG_FORMAT, value: text}
+
+  - it: renders json when asked
+    set:
+      log.format: json
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GRID_LOG_FORMAT, value: json}
+
+  - it: keeps the level beside a json format
+    set:
+      log.level: debug
+      log.format: json
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: RUST_LOG, value: debug}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: GRID_LOG_FORMAT, value: json}
+
+  - it: rejects an unknown format
+    set:
+      log.format: pretty
+    asserts:
+      - failedTemplate: {}

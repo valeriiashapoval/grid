@@ -370,6 +370,14 @@
         "filter": {
           "type": "string",
           "description": "Full RUST_LOG directive, such as info,operator=debug. When set, it replaces level."
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "text",
+            "json"
+          ],
+          "description": "Line format, rendered as GRID_LOG_FORMAT: text for compact readable lines, or json for one JSON object per line."
         }
       }
     },

@@ -240,6 +240,8 @@ spec:
             {{- end }}
             - name: RUST_LOG
               value: {{ include "grid-operator.rustLog" . | quote }}
+            - name: GRID_LOG_FORMAT
+              value: {{ (.Values.log | default dict).format | default "text" | quote }}
           {{- $mounts := list (include "grid-operator.metricsTls.volumeMount" . | trim) | compact }}
           {{- with $mounts }}
           volumeMounts:

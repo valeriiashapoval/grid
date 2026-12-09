@@ -8,6 +8,7 @@ members = [
   "crates/fleet-dashboard",
   "crates/fips",
   "crates/fips/openssl",
+  "crates/logging",
   "crates/mock-providers",
   "crates/operator",
   "crates/overlay-sync",
@@ -31,6 +32,7 @@ license = "Apache-2.0"
 metrics = "0.24.6"
 version = { path = "crates/version" }
 grid-fips = { path = "crates/fips" }
+grid-logging = { path = "crates/logging" }
 grid-openssl-fips = { path = "crates/fips/openssl" }
 tempfile = "3.0.0"
 status-harness = { path = "crates/status-harness" }

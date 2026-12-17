@@ -900,6 +900,7 @@ async fn publish_pending_withdrawals(
         match trust.sign(withdrawal_broadcast(site_name, &grid_id, revision)) {
             Ok(withdrawal) => {
                 if let Err(error) = node.publish_state_broadcast(&withdrawal) {
+                    crate::metrics::record_swim_state_broadcast_refused(refused_reason(&error));
                     tracing::warn!(%grid_id, %error, "failed to publish pending GridNetwork withdrawal");
                     continue;
                 }
@@ -1932,8 +1933,8 @@ async fn run_loop(
                 };
                 // Publish through foca's dedicated custom-broadcast path so
                 // every currently available candidate receives the update.
-                if let Err(e) = node.publish_state_broadcast(&bc) {
-                    tracing::warn!(error = %e, "failed to encode state broadcast");
+                if let Err(error) = node.publish_state_broadcast(&bc) {
+                    report_refused_state_broadcast("state", &error);
                 } else {
                     let broadcast_out = node.broadcast();
                     drain_output(
@@ -2060,8 +2061,8 @@ async fn run_loop(
                                 continue;
                             },
                         };
-                        if let Err(e) = node.publish_state_broadcast(&bc) {
-                            tracing::warn!(error = %e, "failed to encode retained state broadcast");
+                        if let Err(error) = node.publish_state_broadcast(&bc) {
+                            report_refused_state_broadcast("retained state", &error);
                         } else {
                             let output = node.broadcast();
                             drain_output(
@@ -2189,12 +2190,32 @@ fn publish_address_broadcast(
     .with_signals_address(signals_address.map(str::to_owned));
 
     for scoped in trust.per_strict_grid(broadcast) {
-        let published =
-            scoped.and_then(|signed| node.publish_state_broadcast(&signed).map_err(|error| error.to_string()));
-        if let Err(error) = published {
-            tracing::warn!(%error, "failed to encode address broadcast");
+        match scoped {
+            Ok(signed) => {
+                if let Err(error) = node.publish_state_broadcast(&signed) {
+                    report_refused_state_broadcast("address", &error);
+                }
+            },
+            Err(error) => tracing::warn!(%error, "failed to sign address broadcast"),
         }
     }
+}
+
+/// The bounded metric reason for a state broadcast SWIM refused.
+fn refused_reason(error: &swim::node::PublishStateBroadcastError) -> &'static str {
+    match error {
+        swim::node::PublishStateBroadcastError::TooLarge { .. } => "too_large",
+        swim::node::PublishStateBroadcastError::Queue(_) => "queue",
+        swim::node::PublishStateBroadcastError::Encode(_) => "encode",
+    }
+}
+
+/// Count and log a `kind` state broadcast SWIM refused. No peer receives it, so the refusal must
+/// not pass as a debug line: a too-large one carries its size and the budget it missed.
+fn report_refused_state_broadcast(kind: &str, error: &swim::node::PublishStateBroadcastError) {
+    let reason = refused_reason(error);
+    crate::metrics::record_swim_state_broadcast_refused(reason);
+    tracing::warn!(%error, reason, "{kind} broadcast refused; peers do not receive it");
 }
 
 /// Signed-gossip trust the runtime enforces, by grid ID.
@@ -4384,6 +4405,33 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // Dead-member eviction
+    #[test]
+    fn an_oversized_state_broadcast_is_refused_as_too_large() {
+        let addr = "127.0.0.1:7946".parse().unwrap_or_else(|_| std::process::abort());
+        let mut node = SwimNode::new(NodeId::with_generation("site-local".to_owned(), addr, 1));
+        let oversized = swim::StateBroadcast::new(
+            "site-local".to_owned(),
+            1,
+            GridStateSnapshot::new("site-local".to_owned()),
+            None,
+        )
+        .with_cert(Some("x".repeat(4_096)));
+        let error = node
+            .publish_state_broadcast(&oversized)
+            .expect_err("a broadcast past the SWIM payload budget is refused");
+        assert_eq!(refused_reason(&error), "too_large");
+        let message = error.to_string();
+        assert!(
+            message.contains("exceeding safe SWIM payload budget"),
+            "the refusal names the budget it missed: {message}"
+        );
+        report_refused_state_broadcast("state", &error);
+        assert!(
+            node.publish_state_broadcast(&provider_broadcast(0.1)).is_ok(),
+            "an update within the budget still queues"
+        );
+    }
+
     // -----------------------------------------------------------------------
 
     /// A node holding site-a's providers, and the state it publishes.

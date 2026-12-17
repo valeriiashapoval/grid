@@ -182,6 +182,7 @@ already did. Both fire above four fifths of a cap for five minutes:
 | `grid_operator_routed` | gauge | | 1 while the signals and SWIM Services route to this replica. It drops before the lease is released. |
 | `grid_operator_lease_waiting` | gauge | `reason` | 1 for why this replica is not contending for the lease: `unelected_replica` while a replica of the operator Deployment runs without leader election, `replicas_unreadable` while the replicas cannot be listed. |
 | `grid_swim_key_pending_dropped_total` | counter | | Inbound SWIM packets dropped while the key is pending. |
+| `grid_swim_state_broadcasts_refused_total` | counter | `reason` | State broadcasts SWIM refused before queueing: `too_large` past the SWIM payload budget, `queue` refused by foca, `encode` unencodable. No peer receives a refused broadcast until a later one carries its state. |
 
 Certificate expiry is the one to alert on. Renewal starts when a third of the
 lifetime remains, so this falling toward now means renewal has been failing for

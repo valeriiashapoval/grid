@@ -75,6 +75,8 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
         .unwrap_or_else(|_| std::process::abort());
     r.register(Box::new(SWIM_PENDING_DROPS.clone()))
         .unwrap_or_else(|_| std::process::abort());
+    r.register(Box::new(SWIM_STATE_BROADCASTS_REFUSED.clone()))
+        .unwrap_or_else(|_| std::process::abort());
     r.register(Box::new(SIGNALS_SHED.clone()))
         .unwrap_or_else(|_| std::process::abort());
     r.register(Box::new(SIGNALS_CONNECTION_CAP.clone()))
@@ -701,6 +703,19 @@ static SWIM_PENDING_DROPS: LazyLock<IntCounter> = LazyLock::new(|| {
     .unwrap_or_else(|_| std::process::abort())
 });
 
+/// State broadcasts SWIM refused before queueing, by bounded reason: `too_large`, `queue` or
+/// `encode`. No peer receives a refused broadcast until a later one carries its state.
+static SWIM_STATE_BROADCASTS_REFUSED: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "grid_swim_state_broadcasts_refused_total",
+            "SWIM state broadcasts refused before queueing, by reason",
+        ),
+        &["reason"],
+    )
+    .unwrap_or_else(|_| std::process::abort())
+});
+
 // ---------------------------------------------------------------------------
 // Peer polling
 //
@@ -1196,6 +1211,12 @@ pub(crate) fn record_swim_pending_drop() {
     SWIM_PENDING_DROPS.inc();
 }
 
+/// Count a state broadcast SWIM refused before queueing, by `reason`: `too_large`, `queue`
+/// or `encode`.
+pub(crate) fn record_swim_state_broadcast_refused(reason: &'static str) {
+    SWIM_STATE_BROADCASTS_REFUSED.with_label_values(&[reason]).inc();
+}
+
 /// Count a signals connection shed by `limit`: `total`, `handshake`, `source` or `peer`.
 pub fn record_signals_shed(limit: &str) {
     SIGNALS_SHED.with_label_values(&[limit]).inc();
@@ -1615,6 +1636,18 @@ mod tests {
         assert!(
             labels.iter().all(|(name, _)| *name == "event"),
             "no reporter identity label"
+        );
+    }
+
+    #[test]
+    fn a_refused_state_broadcast_is_counted_by_reason() {
+        let before = SWIM_STATE_BROADCASTS_REFUSED.with_label_values(&["too_large"]).get();
+        record_swim_state_broadcast_refused("too_large");
+        let after = SWIM_STATE_BROADCASTS_REFUSED.with_label_values(&["too_large"]).get();
+        assert!(after > before, "the refusal is counted: {before} then {after}");
+        assert!(
+            scrape().contains(r#"grid_swim_state_broadcasts_refused_total{reason="too_large"}"#),
+            "the counter is registered for the scrape"
         );
     }
 

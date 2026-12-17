@@ -1524,8 +1524,8 @@ impl<'snap> Sites<'snap> {
 /// accept new work is an eligibility boundary. Within that group, choose a
 /// pressure tier before affinity, keeping entirely missing telemetry as
 /// fallback. Spread observed room by pressure. Unknown capacity uses
-/// mean-known weights. Queue-only and saturated tiers retain least-queue
-/// routing.
+/// mean-known weights. A saturated tier draws by capacity and leans on the
+/// shorter queues; a queue-only tier retains least-queue routing.
 #[expect(
     clippy::too_many_arguments,
     reason = "the request path passes its inputs directly rather than build a struct per request"
@@ -1572,6 +1572,9 @@ pub(crate) fn select_spread<'snap>(
     let spread = eligible.iter().all(|(candidate, ..)| has_room(candidate));
     let kept = narrowed(&eligible, narrow);
     let pressure_known = kept.iter().all(|(candidate, ..)| candidate.rho.is_some());
+    if !spread && pressure_known {
+        return overflow_choice(&kept, turn).map(|chosen| Pick::new(chosen, all_silent));
+    }
     let pool = if !spread || kept.iter().all(|(candidate, ..)| candidate.rho.is_none()) {
         let best = kept.iter().map(|(.., score)| score).fold(f64::INFINITY, f64::min);
         Sites::gather(kept.iter().filter(|(.., score)| score.total_cmp(&best).is_eq()))
@@ -1720,6 +1723,27 @@ fn two_choices<'snap>(sites: &Sites<'snap>, turn: usize, unpublished: f64) -> Op
     let headroom = |candidate: &RouteCandidate| (1.0 - candidate.rho.unwrap_or(0.0)).max(0.0);
     let (kept, other) = (headroom(first.0), headroom(second.0));
     let moved = if other > kept { 1.0 - kept / other } else { 0.0 };
+    Some(if unit(turn, SALTS.2) < moved { second } else { first })
+}
+
+/// With no room anywhere, draw two sites by capacity and move to the second in proportion to
+/// how much shorter its queue reads. Every replica reads the same snapshot, so taking the
+/// shortest queue outright sends them all to one site until the next one; drawing keeps the
+/// split by capacity while the queues are even and leans on the shorter ones as they part.
+fn overflow_choice<'snap>(sites: &Sites<'snap>, turn: usize) -> Option<Site<'snap>> {
+    static OVERFLOW: LazyLock<metrics::Counter> =
+        LazyLock::new(|| metrics::counter!("grid_route_selections_total", "path" => "overflow"));
+    OVERFLOW.increment(1);
+    let unpublished = mean_capacity(sites);
+    let capacity = |candidate: &RouteCandidate| candidate.capacity.unwrap_or(unpublished) * f64::from(candidate.weight);
+    let first = weighted(sites, unit(turn, SALTS.0), None, capacity)?;
+    let second = weighted(sites, unit(turn, SALTS.1), Some(first.0), capacity).unwrap_or(first);
+    let (first_queue, second_queue) = (first.2, second.2.max(0.0));
+    let moved = if first_queue > second_queue {
+        1.0 - second_queue / first_queue
+    } else {
+        0.0
+    };
     Some(if unit(turn, SALTS.2) < moved { second } else { first })
 }
 
@@ -3074,6 +3098,29 @@ pub(crate) mod tests {
             (2_700..=3_300).contains(&taken["a"]),
             "a has three quarters of the capacity: {taken:?}"
         );
+    }
+
+    #[test]
+    fn with_no_room_anywhere_a_shorter_queue_takes_more_but_not_every_request() {
+        let mut snapshot = loaded(&[
+            ("a", Some(10.0), Some(10.0)),
+            ("b", Some(10.0), Some(10.0)),
+            ("c", Some(10.0), Some(10.0)),
+        ]);
+        // Every gateway replica reads these queues until the next snapshot.
+        for (candidate, score) in snapshot.candidates.iter().zip(&mut snapshot.scores) {
+            *score = match candidate.site.as_ref() {
+                "a" => 2.0,
+                "b" => 6.0,
+                _ => 10.0,
+            };
+        }
+        let taken = shares(&snapshot, 3_000, &KeepAll);
+        let (a, b, c) = (taken["a"], taken["b"], taken["c"]);
+        assert!(a > b && b > c, "the shorter queue takes more: {taken:?}");
+        // Expected about 1733, 867 and 400.
+        assert!(a <= 2_000, "the shortest queue does not take the whole load: {taken:?}");
+        assert!(c >= 250, "the longest queue still takes a share: {taken:?}");
     }
 
     #[test]

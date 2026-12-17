@@ -39,6 +39,10 @@ const IDLE_MS: i64 = 10_000;
 /// it leaves the horizon and the first snapshots after it settle.
 const WARM_UP_MS: i64 = 30_000;
 
+/// Simulated time before an overload's split is counted: every site first fills its slots, and
+/// the room each read on the way there leaves the queues uneven until they have grown.
+const OVERLOAD_WARM_UP_MS: i64 = 60_000;
+
 /// How many starting points a run is repeated over. The loop is chaotic enough that one starting
 /// point can pass where the next queues a hundred, so a single run proves nothing.
 const PHASES: usize = 5;
@@ -74,6 +78,8 @@ struct Scenario {
     publish: Publish,
     /// The second site's slots from 40 s on, when it loses capacity.
     cut_to: Option<usize>,
+    /// Simulated time before the run counts what it measures.
+    warm_up_ms: i64,
 }
 
 impl Scenario {
@@ -84,6 +90,15 @@ impl Scenario {
             idle_ms: IDLE_MS,
             publish,
             cut_to: None,
+            warm_up_ms: WARM_UP_MS,
+        }
+    }
+
+    /// Steady load above every site's capacity on an idle grid, counted once the queues grow.
+    fn overload(arriving: usize, publish: Publish) -> Self {
+        Self {
+            warm_up_ms: OVERLOAD_WARM_UP_MS,
+            ..Self::steady(arriving, publish)
         }
     }
 
@@ -97,16 +112,36 @@ impl Scenario {
 
     /// The most requests waiting at any one site over [`PHASES`] starting points.
     fn peak_waiting(&self, sites: &[SiteSpec]) -> usize {
+        self.peak(sites, |serving| {
+            serving.iter().map(|site| site.waiting).max().unwrap_or(0)
+        })
+    }
+
+    /// The most requests waiting at one site above the mean of every site, over [`PHASES`]
+    /// starting points: how unevenly the queues are split, whatever their size.
+    fn peak_above_mean(&self, sites: &[SiteSpec]) -> usize {
+        self.peak(sites, |serving| {
+            let mean = serving.iter().map(|site| site.waiting).sum::<usize>() / serving.len().max(1);
+            serving
+                .iter()
+                .map(|site| site.waiting.saturating_sub(mean))
+                .max()
+                .unwrap_or(0)
+        })
+    }
+
+    /// The most `measure` reads over [`PHASES`] starting points.
+    fn peak(&self, sites: &[SiteSpec], measure: impl Fn(&[Serving]) -> usize) -> usize {
         (0..PHASES)
-            .map(|phase| self.run(sites, phase * 7_919))
+            .map(|phase| self.run(sites, phase * 7_919, &measure))
             .max()
             .unwrap_or(0)
     }
 
-    /// The most requests waiting at any one site, after [`WARM_UP_MS`], while requests are routed
+    /// The most `measure` reads of the sites once the warm-up is over, while requests are routed
     /// between `sites` by the real selection over snapshots [`POLL_MS`] apart, the first request
     /// being turn `first_turn`.
-    fn run(&self, sites: &[SiteSpec], first_turn: usize) -> usize {
+    fn run(&self, sites: &[SiteSpec], first_turn: usize, measure: impl Fn(&[Serving]) -> usize) -> usize {
         let mut grid = Harness::new(HORIZON_MS);
         // Teach every ceiling with one sample holding its slots and nothing waiting.
         let mut snapshot = grid.refresh(sites, NOW_MS, |site| site.capacity, 0.0);
@@ -156,8 +191,8 @@ impl Scenario {
                     site.waiting += 1;
                 }
             }
-            if since_start >= WARM_UP_MS {
-                peak = peak.max(serving.iter().map(|site| site.waiting).max().unwrap_or(0));
+            if since_start >= self.warm_up_ms {
+                peak = peak.max(measure(&serving));
             }
         }
         peak
@@ -283,4 +318,20 @@ fn a_site_that_loses_three_quarters_of_its_slots_is_shed() {
         peak <= SLOTS * 3 / 2,
         "a queue of {peak} at the cut site is the pick failing to move away from it"
     );
+}
+
+#[test]
+fn sites_behind_the_scheduler_split_an_overload_evenly() {
+    // Taking the shortest queue outright: 174 to 440 above the mean. With no room anywhere every
+    // replica reads the same queues, so the outright pick moves the whole load between sites.
+    // 7 a step is seven sixths of capacity, 9 is half as much again and 12 is twice it.
+    for publish in [KV_BINDS, KV_SPARE] {
+        for arriving in [7, 9, 12] {
+            let peak = Scenario::overload(arriving, publish).peak_above_mean(&equal(&["a", "b", "c"]));
+            assert!(
+                peak <= SLOTS * 2,
+                "at {arriving} a step against 6 served, a site {peak} above the mean queue is the overload herding"
+            );
+        }
+    }
 }

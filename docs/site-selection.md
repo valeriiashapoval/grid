@@ -24,7 +24,10 @@ sites, it draws two by capacity and moves from the first to the second in propor
 to the extra headroom the second has. With two, weights are capacity over 1 + rho, with each share bounded to
 10–90 percent. Unknown capacity receives the mean known capacity, or equal weights
 when all capacities are unknown. Missing rho uses capacity-weighted selection.
-Queue-only and saturated selection retain sites tied on the least queue depth.
+Queue-only selection retains sites tied on the least queue depth. When no site has
+room, selection draws two saturated sites by capacity and moves from the first to the
+second in proportion to how much shorter the second's queue is, so gateway replicas
+reading the same snapshot do not all send their load to the one shortest queue.
 Selection excludes unready sites. A site demoted by gateway health checks is a last
 resort if it remains admitted.
 

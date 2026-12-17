@@ -769,7 +769,7 @@ lesser, `grid_route_site_ceiling`, should settle near the engine's running plate
 means the site was queued whenever it ran high, raise
 `explore_floor`); `grid_route_site_rho` should reach 1.0 as the engine queue forms and fall as
 it drains (swinging, lower `smoothing`; lagging, raise it); `grid_route_selections_total{path}`
-should be mostly `two_choices` (much `by_capacity` means the grid is full or `ceiling_floor` is
+should be mostly `two_choices` (much `overflow` means the grid is full or `ceiling_floor` is
 too low); with shedding on, `grid_route_shedding{model}` should engage as queues form and
 release as they drain (late, shorten `full_after_ms`; flapping, lengthen `room_after_ms`).
 
